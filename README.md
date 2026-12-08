@@ -113,7 +113,7 @@ npx wrangler deploy
 
 ```bash
 # Clone & run
-git clone <your-repo-url>
+git clone https://github.com/Gaurav-x111/gitchat
 cd gitchat
 
 # Run the Flutter client with your worker URL
