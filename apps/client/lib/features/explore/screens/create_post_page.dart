@@ -370,6 +370,10 @@ class _CreatePostPageState extends ConsumerState<CreatePostPage> {
               ],
             ),
           ),
+        ),
+      ),
+    );
+  }
 }
 
 class _LocalMediaPreview extends StatelessWidget {
@@ -696,7 +700,7 @@ class _Field extends StatelessWidget {
 
   final TextEditingController controller;
   final String label;
-  late final IconData icon;
+  final IconData icon;
 
   @override
   Widget build(BuildContext context) => TextField(

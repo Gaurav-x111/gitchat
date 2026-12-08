@@ -161,67 +161,71 @@ class _RepositoryTile extends StatelessWidget {
   final GithubRepo repo;
 
   @override
-  Widget build(BuildContext context) => Card(
-        color: Theme.of(context).brightness == Brightness.dark
-            ? Colors.grey[850]
-            : Colors.white,
-        margin: const EdgeInsets.only(bottom: AppSpacing.md),
-        child: ListTile(
-          contentPadding: const EdgeInsets.all(AppSpacing.md),
-          leading: CircleAvatar(
-            radius: 24,
-            backgroundColor: Colors.grey[800],
-            child: Icon(Icons.code, color: Colors.grey[400]),
-          ),
-          title: Text(
-            repo.name,
-            style: const TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.w600,
-              color: Colors.white,
-            ),
-          ),
-          subtitle: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SizedBox(height: AppSpacing.xs),
-              Text(
-                repo.description.isEmpty ? 'No description' : repo.description,
-                style: TextStyle(fontSize: 12, color: Colors.grey[400]),
-                overflow: TextOverflow.ellipsis,
-                maxLines: 2,
-              ),
-              const SizedBox(height: AppSpacing.xs),
-              Row(
-                children: [
-                  const Icon(Icons.star, size: 12, color: Colors.amber),
-                  const SizedBox(width: AppSpacing.xs),
-                  Text(
-                    '${repo.stars}',
-                    style: TextStyle(fontSize: 11, color: Colors.grey[300]),
-                  ),
-                  const SizedBox(width: AppSpacing.sm),
-                  if (repo.language != null)
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 3, vertical: 1),
-                      decoration: BoxDecoration(
-                        color: Colors.grey[700],
-                        borderRadius: BorderRadius.circular(3),
-                      ),
-                      child: Text(
-                        repo.language!,
-                        style: TextStyle(fontSize: 9, color: Colors.grey[400]),
-                      ),
-                    ),
-                ],
-              ),
-            ],
-          ),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: () => openRepoBrowser(context, repo),
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).brightness == Brightness.dark
+        ? AppColors.dark
+        : AppColors.light;
+    return Card(
+      color: colors.bgSurface,
+      margin: const EdgeInsets.only(bottom: AppSpacing.md),
+      child: ListTile(
+        contentPadding: const EdgeInsets.all(AppSpacing.md),
+        leading: CircleAvatar(
+          radius: 24,
+          backgroundColor: colors.bgElevated,
+          child: Icon(Icons.code, color: colors.textSecondary),
         ),
-      );
+        title: Text(
+          repo.name,
+          style: TextStyle(
+            fontSize: 14,
+            fontWeight: FontWeight.w600,
+            color: colors.textPrimary,
+          ),
+        ),
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const SizedBox(height: AppSpacing.xs),
+            Text(
+              repo.description.isEmpty ? 'No description' : repo.description,
+              style: TextStyle(fontSize: 12, color: colors.textSecondary),
+              overflow: TextOverflow.ellipsis,
+              maxLines: 2,
+            ),
+            const SizedBox(height: AppSpacing.xs),
+            Row(
+              children: [
+                const Icon(Icons.star, size: 12, color: Colors.amber),
+                const SizedBox(width: AppSpacing.xs),
+                Text(
+                  '${repo.stars}',
+                  style: TextStyle(fontSize: 11, color: colors.textSecondary),
+                ),
+                const SizedBox(width: AppSpacing.sm),
+                if (repo.language != null)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 3, vertical: 1),
+                    decoration: BoxDecoration(
+                      color: colors.bgElevated,
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                    child: Text(
+                      repo.language!,
+                      style:
+                          TextStyle(fontSize: 9, color: colors.textSecondary),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+        trailing: Icon(Icons.chevron_right, color: colors.textSecondary),
+        onTap: () => openRepoBrowser(context, repo),
+      ),
+    );
+  }
 }
 
 class _EmptyState extends ConsumerWidget {

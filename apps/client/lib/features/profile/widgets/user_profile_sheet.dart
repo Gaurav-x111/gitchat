@@ -70,6 +70,8 @@ class UserProfileSheet extends ConsumerWidget {
     final profile = ref.watch(githubProfileProvider(username));
     final socials = ref.watch(githubSocialAccountsProvider(username));
     final peer = ref.watch(peerProvider(username));
+    final isBot = username.toLowerCase() == 'github';
+    final canCall = !isBot && peer.valueOrNull != null;
 
     return Container(
       decoration: BoxDecoration(
@@ -280,20 +282,22 @@ class UserProfileSheet extends ConsumerWidget {
                 icon: const Icon(Icons.chat_bubble_outline, size: 16),
                 label: Text('Message @$username'),
               ),
-              OutlinedButton.icon(
-                onPressed: () => onPush(
-                  '/call/${Uri.encodeComponent(username)}?mode=voice',
+              if (canCall) ...[
+                OutlinedButton.icon(
+                  onPressed: () => onPush(
+                    '/call/${Uri.encodeComponent(username)}?mode=voice',
+                  ),
+                  icon: const Icon(Icons.call_outlined, size: 16),
+                  label: const Text('Voice Call'),
                 ),
-                icon: const Icon(Icons.call_outlined, size: 16),
-                label: const Text('Voice Call'),
-              ),
-              OutlinedButton.icon(
-                onPressed: () => onPush(
-                  '/call/${Uri.encodeComponent(username)}?mode=video',
+                OutlinedButton.icon(
+                  onPressed: () => onPush(
+                    '/call/${Uri.encodeComponent(username)}?mode=video',
+                  ),
+                  icon: const Icon(Icons.videocam_outlined, size: 16),
+                  label: const Text('Video Call'),
                 ),
-                icon: const Icon(Icons.videocam_outlined, size: 16),
-                label: const Text('Video Call'),
-              ),
+              ],
               OutlinedButton.icon(
                 onPressed: () => unawaited(
                   launchUrl(

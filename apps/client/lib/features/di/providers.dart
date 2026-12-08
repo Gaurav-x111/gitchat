@@ -1,4 +1,6 @@
 // apps/client/lib/features/di/providers.dart
+import 'dart:convert';
+
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:material_ui/material_ui.dart';
@@ -17,7 +19,8 @@ final appConfigProvider = Provider<AppConfig>((ref) => AppConfig.instance);
 
 /// Always overridden in `main()` with the pre-loaded instance.
 final sharedPreferencesProvider = Provider<SharedPreferences>((ref) {
-  throw UnimplementedError('sharedPreferencesProvider must be overridden in main()');
+  throw UnimplementedError(
+      'sharedPreferencesProvider must be overridden in main()');
 });
 
 // ── HTTP client ────────────────────────────────────────────────────────
@@ -70,7 +73,8 @@ final githubPatProvider = Provider<String?>((ref) {
 });
 
 final authServiceProvider = Provider<AuthService>((ref) {
-  return AuthService(ref.watch(dioClientProvider), ref.watch(appConfigProvider));
+  return AuthService(
+      ref.watch(dioClientProvider), ref.watch(appConfigProvider));
 });
 
 // ── Auth ───────────────────────────────────────────────────────────────
@@ -90,7 +94,8 @@ class AuthState {
   final String? accessToken;
   final String? error;
 
-  bool get isAuthenticated => status == AuthStatus.authenticated && user != null;
+  bool get isAuthenticated =>
+      status == AuthStatus.authenticated && user != null;
 
   AuthState copyWith({
     AuthStatus? status,
@@ -350,6 +355,13 @@ class LinkMeta {
         description: json['description'] as String?,
         imageUrl: json['image_url'] as String?,
       );
+
+  Map<String, dynamic> toJson() => {
+        'url': url,
+        'title': title,
+        if (description != null) 'description': description,
+        if (imageUrl != null) 'image_url': imageUrl,
+      };
 }
 
 class ExplorePost {
@@ -383,9 +395,7 @@ class ExplorePost {
             json['authorUsername'] as String? ??
             json['username'] as String? ??
             '',
-        content: json['content'] as String? ??
-            json['body'] as String? ??
-            '',
+        content: json['content'] as String? ?? json['body'] as String? ?? '',
         imageUrl: json['image_url'] as String?,
         gifUrl: json['gif_url'] as String?,
         linkMeta: json['link_meta'] != null
@@ -437,6 +447,19 @@ class ExplorePost {
         commentsCount: commentsCount ?? this.commentsCount,
         isLiked: isLiked ?? this.isLiked,
       );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'author_username': authorUsername,
+        'content': content,
+        'created_at': createdAt.toIso8601String(),
+        if (imageUrl != null) 'image_url': imageUrl,
+        if (gifUrl != null) 'gif_url': gifUrl,
+        if (linkMeta != null) 'link_meta': linkMeta!.toJson(),
+        'likes_count': likesCount,
+        'comments_count': commentsCount,
+        'is_liked': isLiked,
+      };
 }
 
 class PostComment {
@@ -460,7 +483,7 @@ class PostComment {
         authorUsername: json['author_username'] as String? ?? '',
         content: json['content'] as String? ?? '',
         createdAt: ExplorePost._parseCreatedAt(
-          json['created_at'] ?? json['createdAt']),
+            json['created_at'] ?? json['createdAt']),
       );
 }
 
@@ -505,8 +528,49 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
   final DioClient _client;
   final Ref _ref;
 
+  static const _localPostsKey = 'local_explore_posts_v1';
+  static const _seedPostIds = <String>{
+    'post-octocat',
+    'post-sindresorhus',
+    'post-gaearon',
+  };
+
   String get _username =>
       _ref.read(authNotifierProvider).user?.username ?? 'devuser';
+
+  List<ExplorePost> _readLocalPosts() {
+    final raw = _ref.read(sharedPreferencesProvider).getString(_localPostsKey);
+    if (raw == null || raw.isEmpty) return const <ExplorePost>[];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const <ExplorePost>[];
+      return decoded
+          .whereType<Map>()
+          .map((e) => ExplorePost.fromJson(Map<String, dynamic>.from(e)))
+          .where((post) => post.id.isNotEmpty && post.content.isNotEmpty)
+          .toList();
+    } on Object {
+      return const <ExplorePost>[];
+    }
+  }
+
+  Future<void> _persistLocalPosts(List<ExplorePost> posts) async {
+    await _ref.read(sharedPreferencesProvider).setString(
+          _localPostsKey,
+          jsonEncode(posts.map((post) => post.toJson()).toList()),
+        );
+  }
+
+  List<ExplorePost> _mergePosts(Iterable<ExplorePost> posts) {
+    final seen = <String>{};
+    final merged = <ExplorePost>[];
+    for (final post in posts) {
+      if (post.id.isEmpty || _seedPostIds.contains(post.id)) continue;
+      if (!seen.add(post.id)) continue;
+      merged.add(post);
+    }
+    return merged;
+  }
 
   Future<void> fetchFeed({bool refresh = false}) async {
     if (state.isLoading) return;
@@ -521,13 +585,21 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
           .whereType<Map>()
           .map((e) => ExplorePost.fromJson(e.cast<String, dynamic>()))
           .toList();
+      final localPosts = _readLocalPosts();
       state = state.copyWith(
-        posts: refresh ? posts : [...state.posts, ...posts],
+        posts: refresh
+            ? _mergePosts([...localPosts, ...posts])
+            : _mergePosts([...localPosts, ...state.posts, ...posts]),
         isLoading: false,
         hasMore: posts.length >= 20,
       );
     } on Object catch (e) {
-      state = state.copyWith(isLoading: false, error: describeApiError(e));
+      final localPosts = _readLocalPosts();
+      state = state.copyWith(
+        posts: _mergePosts([...localPosts, ...state.posts]),
+        isLoading: false,
+        error: describeApiError(e),
+      );
     }
   }
 
@@ -566,26 +638,18 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
         return null;
       }
       final post = ExplorePost.fromJson(raw);
-      // 1️⃣ Prepend to in-memory state
       state = state.copyWith(
-        posts: [post, ...state.posts],
+        posts: [post, ...state.posts.where((item) => item.id != post.id)],
         isPublishing: false,
       );
-      // 2️⃣ Persist to SharedPreferences so it survives restarts
-      final cached = _ref
-          .watch(sharedPreferencesProvider)
-          .getString('local_explore_posts_v1');
-      final cachedIds = cached != null ? cached.split(',').where((id) => id.isNotEmpty).toList() : [];
-      // Remove any existing post with same id, then prepend the new one
-      final updated = [post.id, ...cachedIds].where((id) => id.isNotEmpty).toList();
-      await _ref.read(sharedPreferencesProvider).setString(
-            'local_explore_posts_v1',
-            updated.join(','),
-          );
+      final localPosts = _readLocalPosts();
+      await _persistLocalPosts([
+        post,
+        ...localPosts.where((item) => item.id != post.id),
+      ]);
       return post;
     } on Object catch (e) {
-      state = state.copyWith(
-          isPublishing: false, error: describeApiError(e));
+      state = state.copyWith(isPublishing: false, error: describeApiError(e));
       rethrow;
     }
   }
@@ -677,7 +741,9 @@ final postCommentsProvider =
   final client = ref.watch(dioClientProvider);
   final response = await client.get<Map<String, dynamic>>(
     '/explore/posts/$postId/comments',
-    queryParameters: {'username': ref.read(authNotifierProvider).user?.username},
+    queryParameters: {
+      'username': ref.read(authNotifierProvider).user?.username
+    },
   );
   final raw = (response.data?['comments'] as List?) ?? const [];
   return raw
@@ -691,7 +757,9 @@ final postDetailProvider =
   final client = ref.watch(dioClientProvider);
   final response = await client.get<Map<String, dynamic>>(
     '/explore/posts/$postId',
-    queryParameters: {'username': ref.read(authNotifierProvider).user?.username},
+    queryParameters: {
+      'username': ref.read(authNotifierProvider).user?.username
+    },
   );
   final raw = (response.data?['post'] as Map?)?.cast<String, dynamic>();
   return raw == null ? null : ExplorePost.fromJson(raw);
@@ -718,9 +786,8 @@ class ConversationSummary {
             json['peer_username'] ??
             json['peerUsername'] ??
             json['other_username']),
-        lastMessage: _asString(json['last_message'] ??
-            json['lastMessage'] ??
-            json['preview']),
+        lastMessage: _asString(
+            json['last_message'] ?? json['lastMessage'] ?? json['preview']),
         unreadCount: _asInt(json['unread_count'] ?? json['unreadCount']),
         updatedAt: json['updated_at']?.toString(),
       );
@@ -778,7 +845,9 @@ class GithubRepo {
     return GithubRepo(
       name: name,
       fullName: _asString(
-        json['full_name'] ?? json['fullName'] ?? (owner.isEmpty ? name : '$owner/$name'),
+        json['full_name'] ??
+            json['fullName'] ??
+            (owner.isEmpty ? name : '$owner/$name'),
       ),
       description: _asString(json['description']),
       stars: _asInt(json['stargazers_count'] ?? json['stars']),
@@ -806,8 +875,7 @@ class FollowingUser {
   final bool pqReady;
 
   factory FollowingUser.fromJson(Map<String, dynamic> json) => FollowingUser(
-        username:
-            _asString(json['username'] ?? json['login'] ?? json['name']),
+        username: _asString(json['username'] ?? json['login'] ?? json['name']),
         displayName: json['display_name'] is String
             ? json['display_name'] as String
             : json['name'] as String?,
@@ -816,10 +884,9 @@ class FollowingUser {
         pqReady: json['pq_ready'] == true,
       );
 
-  String get avatar =>
-      (avatarUrl != null && avatarUrl!.isNotEmpty)
-          ? avatarUrl!
-          : githubAvatarUrl(username);
+  String get avatar => (avatarUrl != null && avatarUrl!.isNotEmpty)
+      ? avatarUrl!
+      : githubAvatarUrl(username);
 }
 
 String _asString(Object? value) => value == null ? '' : value.toString();
@@ -890,7 +957,8 @@ Future<List<Map<String, dynamic>>> _publicGithubList(
   return _asMapList(data, key: key);
 }
 
-final conversationsProvider = FutureProvider<List<ConversationSummary>>((ref) async {
+final conversationsProvider =
+    FutureProvider<List<ConversationSummary>>((ref) async {
   final client = ref.watch(dioClientProvider);
   final username = ref.read(authNotifierProvider).user?.username ?? '';
   final raw = await _safeApiList(() async {
@@ -911,11 +979,11 @@ final groupsProvider = FutureProvider<List<GroupSummary>>((ref) async {
   final username = ref.read(authNotifierProvider).user?.username ?? '';
   // Read any locally‑cached group IDs from SharedPreferences.
   final cachedIds = ref
-      .watch(sharedPreferencesProvider)
-      .getString('local_groups_v1')
-      ?.split(',')
-      .where((id) => id.isNotEmpty)
-      .toList() ??
+          .watch(sharedPreferencesProvider)
+          .getString('local_groups_v1')
+          ?.split(',')
+          .where((id) => id.isNotEmpty)
+          .toList() ??
       [];
   final raw = await _safeApiList(() async {
     final response = await client.get<dynamic>(
@@ -965,7 +1033,8 @@ final githubRepositoriesProvider =
   return repos;
 });
 
-final githubFollowingProvider = FutureProvider<List<FollowingUser>>((ref) async {
+final githubFollowingProvider =
+    FutureProvider<List<FollowingUser>>((ref) async {
   final client = ref.watch(githubApiDioProvider);
   final token = ref.watch(githubAccessTokenProvider);
   final username = ref.read(authNotifierProvider).user?.username ?? '';
@@ -1000,7 +1069,7 @@ final githubFollowingProvider = FutureProvider<List<FollowingUser>>((ref) async 
 /// search field. Failures are rendered by consumers via AsyncValue.error.
 final githubUserSearchProvider =
     FutureProvider.family<List<FollowingUser>, String>((ref, query) async {
-  final term = query.trim();
+  final term = query.trim().replaceFirst(RegExp(r'^@+'), '');
   final token = ref.watch(githubAccessTokenProvider);
   if (term.length < 2) return const <FollowingUser>[];
   final items = await _publicGithubList(
@@ -1017,8 +1086,9 @@ final githubUserSearchProvider =
 
 /// Live GitHub repository search. [username] scopes the query to one account
 /// when supplied (My Code), otherwise search is global (Explore).
-final githubRepoSearchProvider = FutureProvider.family<List<GithubRepo>,
-    ({String query, String? username})>((ref, args) async {
+final githubRepoSearchProvider =
+    FutureProvider.family<List<GithubRepo>, ({String query, String? username})>(
+        (ref, args) async {
   final term = args.query.trim();
   if (term.isEmpty) return const <GithubRepo>[];
   final token = ref.watch(githubAccessTokenProvider);
@@ -1069,9 +1139,8 @@ class GithubProfile {
   final int publicGists;
   final DateTime? createdAt;
 
-  String get avatar => avatarUrl.isNotEmpty
-      ? avatarUrl
-      : githubAvatarUrl(username);
+  String get avatar =>
+      avatarUrl.isNotEmpty ? avatarUrl : githubAvatarUrl(username);
 
   factory GithubProfile.fromJson(Map<String, dynamic> json) => GithubProfile(
         username: _asString(json['login'] ?? json['username']),
@@ -1149,8 +1218,7 @@ Options _githubOptions([String? token, bool readErrors = false]) => Options(
       headers: {
         'User-Agent': 'GitChat',
         'Accept': 'application/vnd.github+json',
-        if (token != null && token.isNotEmpty)
-          'Authorization': 'Bearer $token',
+        if (token != null && token.isNotEmpty) 'Authorization': 'Bearer $token',
       },
       validateStatus:
           readErrors ? (status) => status != null && status < 500 : null,
@@ -1174,7 +1242,8 @@ final githubProfileProvider =
 });
 
 final githubSocialAccountsProvider =
-    FutureProvider.family<List<GithubSocialAccount>, String>((ref, username) async {
+    FutureProvider.family<List<GithubSocialAccount>, String>(
+        (ref, username) async {
   if (username.isEmpty) return const <GithubSocialAccount>[];
   final token = ref.watch(githubPatProvider);
   final raw = await _safeApiList(() async {
@@ -1187,49 +1256,43 @@ final githubSocialAccountsProvider =
   return raw.map(GithubSocialAccount.fromJson).toList();
 });
 
+Future<String?> _fetchRawReadme(String encodedPath, String? token) async {
+  try {
+    final response = await Dio().get<String>(
+      'https://api.github.com/repos/$encodedPath/readme',
+      options: Options(
+        responseType: ResponseType.plain,
+        validateStatus: (_) => true,
+        headers: {
+          'User-Agent': 'GitChat',
+          'Accept': 'application/vnd.github.raw+json',
+          if (token != null) 'Authorization': 'Bearer $token',
+        },
+      ),
+    );
+    final status = response.statusCode;
+    if (status == null || status < 200 || status >= 300) return null;
+    final data = response.data;
+    if (data == null || data.trim().isEmpty) return null;
+    return data;
+  } on Object {
+    return null;
+  }
+}
+
 final githubProfileReadmeProvider =
     FutureProvider.family<String?, String>((ref, username) async {
   if (username.isEmpty) return null;
-  final token = ref.watch(githubPatProvider);
-  try {
-    final response = await Dio().get<String>(
-      'https://api.github.com/repos/${Uri.encodeComponent(username)}/${Uri.encodeComponent(username)}/readme',
-      options: Options(
-        responseType: ResponseType.plain,
-        headers: {
-          'User-Agent': 'GitChat',
-          'Accept': 'application/vnd.github.raw+json',
-          if (token != null) 'Authorization': 'Bearer $token',
-        },
-      ),
-    );
-    final data = response.data ?? '';
-    return data.trim().isEmpty ? null : data;
-  } on Object catch (_) {
-    return null;
-  }
+  final login = Uri.encodeComponent(username);
+  return _fetchRawReadme('$login/$login', ref.watch(githubPatProvider));
 });
 
-final githubRepoReadmeProvider = FutureProvider.family<String?, String>((ref, fullName) async {
-  if (fullName.isEmpty || !fullName.contains('/')) return null;
-  final token = ref.watch(githubPatProvider);
-  try {
-    final response = await Dio().get<String>(
-      'https://api.github.com/repos/${Uri.encodeComponent(fullName.split('/').first)}/${Uri.encodeComponent(fullName.split('/').sublist(1).join('/'))}/readme',
-      options: Options(
-        responseType: ResponseType.plain,
-        headers: {
-          'User-Agent': 'GitChat',
-          'Accept': 'application/vnd.github.raw+json',
-          if (token != null) 'Authorization': 'Bearer $token',
-        },
-      ),
-    );
-    final data = response.data ?? '';
-    return data.trim().isEmpty ? null : data;
-  } on Object catch (_) {
-    return null;
-  }
+final githubRepoReadmeProvider =
+    FutureProvider.family<String?, String>((ref, fullName) async {
+  final parts = fullName.split('/');
+  if (parts.length < 2 || parts.first.isEmpty) return null;
+  final path = parts.map(Uri.encodeComponent).join('/');
+  return _fetchRawReadme(path, ref.watch(githubPatProvider));
 });
 
 final githubRepoDetailProvider =
@@ -1252,7 +1315,8 @@ final githubRepoDetailProvider =
 });
 
 final githubEventsProvider =
-    FutureProvider.family<List<GithubEventSummary>, String>((ref, username) async {
+    FutureProvider.family<List<GithubEventSummary>, String>(
+        (ref, username) async {
   if (username.isEmpty) return const <GithubEventSummary>[];
   final token = ref.watch(githubPatProvider);
   final raw = await _safeApiList(() async {
@@ -1368,7 +1432,9 @@ Future<void> saveGithubTokenAndRefresh(WidgetRef ref, String token) async {
   if (value.isEmpty) {
     throw ArgumentError.value(token, 'token', 'A GitHub token is required');
   }
-  await ref.read(sharedPreferencesProvider).setString('github_backup_token', value);
+  await ref
+      .read(sharedPreferencesProvider)
+      .setString('github_backup_token', value);
   ref.invalidate(githubPatProvider);
   ref.invalidate(githubRepositoriesProvider);
   ref.invalidate(githubFollowingProvider);

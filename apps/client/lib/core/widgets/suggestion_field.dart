@@ -211,56 +211,61 @@ class _SuggestionFieldState extends ConsumerState<SuggestionField> {
               borderRadius: BorderRadius.circular(AppSpacing.inputRadius),
               border: Border.all(color: colors.borderSubtle),
             ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                for (var i = 0; i < suggestions.length; i++)
-                  InkWell(
-                    onTap: () {
-                      final active = _activeToken();
-                      if (active != null) _insert(suggestions[i], active);
-                    },
-                    child: Container(
-                      color: i == index
-                          ? colors.accentBlue.withValues(alpha: 0.14)
-                          : null,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: AppSpacing.md,
-                        vertical: AppSpacing.sm,
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(
-                            token?.trigger == '/'
-                                ? Icons.terminal
-                                : Icons.alternate_email,
-                            size: 14,
-                            color: colors.accentBlue,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 240),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (var i = 0; i < suggestions.length; i++)
+                      InkWell(
+                        onTap: () {
+                          final active = _activeToken();
+                          if (active != null) _insert(suggestions[i], active);
+                        },
+                        child: Container(
+                          color: i == index
+                              ? colors.accentBlue.withValues(alpha: 0.14)
+                              : null,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: AppSpacing.md,
+                            vertical: AppSpacing.sm,
                           ),
-                          const SizedBox(width: AppSpacing.sm),
-                          Text(
-                            suggestions[i].label,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: colors.textPrimary,
-                            ),
-                          ),
-                          const SizedBox(width: AppSpacing.sm),
-                          Expanded(
-                            child: Text(
-                              suggestions[i].subtitle,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: colors.textSecondary,
+                          child: Row(
+                            children: [
+                              Icon(
+                                token?.trigger == '/'
+                                    ? Icons.terminal
+                                    : Icons.alternate_email,
+                                size: 14,
+                                color: colors.accentBlue,
                               ),
-                            ),
+                              const SizedBox(width: AppSpacing.sm),
+                              Text(
+                                suggestions[i].label,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: colors.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(width: AppSpacing.sm),
+                              Expanded(
+                                child: Text(
+                                  suggestions[i].subtitle,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: colors.textSecondary,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                        ],
+                        ),
                       ),
-                    ),
-                  ),
-              ],
+                  ],
+                ),
+              ),
             ),
           ),
         Focus(

@@ -117,9 +117,12 @@ class _Heatmap extends StatelessWidget {
       if (date.month != lastMonth && date.isBefore(today)) {
         lastMonth = date.month;
         months.add(SizedBox(
-          width: 15,
+          width: 24,
           child: Text(
             _monthLabel(date.month),
+            maxLines: 1,
+            softWrap: false,
+            overflow: TextOverflow.visible,
             style: TextStyle(fontSize: 9, color: colors.textSecondary),
           ),
         ));
@@ -138,12 +141,16 @@ class _Heatmap extends StatelessWidget {
             children: [
               Column(
                 children: [
-                  const SizedBox(height: 14),
-                  for (final label in ['Mon', '', 'Wed', '', 'Fri', '', ''])
+                  const SizedBox(height: 15),
+                  for (final label in ['', 'Mon', '', 'Wed', '', 'Fri', ''])
                     SizedBox(
+                      width: 24,
                       height: 15,
                       child: Text(
                         label,
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.visible,
                         style: TextStyle(
                           fontSize: 8,
                           color: colors.textSecondary,

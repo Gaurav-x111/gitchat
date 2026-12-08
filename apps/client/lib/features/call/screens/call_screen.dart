@@ -1,5 +1,10 @@
+import 'dart:async';
+
+import 'package:audioplayers/audioplayers.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 import '../../../core/theme/app_spacing.dart';
 import '../../../core/theme/app_theme.dart';
@@ -28,18 +33,131 @@ class _CallScreenState extends State<CallScreen> {
   late bool _muted;
   late bool _cameraOff;
   bool _ended = false;
+  bool _mediaReady = false;
+  bool _mediaDisposed = false;
+  bool _rendererInitialized = false;
+  String? _mediaError;
   final List<String> _extraPeers = <String>[];
+  final RTCVideoRenderer _localRenderer = RTCVideoRenderer();
+  final AudioPlayer _ringtonePlayer = AudioPlayer();
+  MediaStream? _localStream;
 
   @override
   void initState() {
     super.initState();
     _muted = false;
     _cameraOff = !widget.video;
+    unawaited(_startCall());
   }
 
-  void _toggleMic() => setState(() => _muted = !_muted);
+  @override
+  void dispose() {
+    unawaited(_disposeMedia());
+    super.dispose();
+  }
 
-  void _toggleCamera() => setState(() => _cameraOff = !_cameraOff);
+  Future<void> _startCall() async {
+    if (widget.video) {
+      await _localRenderer.initialize();
+      _rendererInitialized = true;
+    }
+    await _playRingtone();
+    if (!mounted) return;
+    final granted = await _requestPermissions();
+    if (!mounted) return;
+    if (!granted) {
+      await _ringtonePlayer.stop();
+      if (mounted) {
+        setState(() => _mediaError = widget.video
+            ? 'Camera and microphone access is required to join a call.'
+            : 'Microphone access is required to join a call.');
+      }
+      return;
+    }
+    try {
+      final stream = await navigator.mediaDevices.getUserMedia({
+        'audio': true,
+        'video': widget.video
+            ? <String, dynamic>{
+                'facingMode': 'user',
+                'width': 640,
+                'height': 480,
+              }
+            : false,
+      });
+      if (!mounted) {
+        await _stopStream(stream);
+        return;
+      }
+      setState(() {
+        _localStream = stream;
+        if (widget.video) _localRenderer.srcObject = stream;
+        _mediaReady = true;
+      });
+    } on Object catch (error) {
+      await _ringtonePlayer.stop();
+      if (mounted) {
+        setState(() => _mediaError = 'Could not start media: $error');
+      }
+    }
+  }
+
+  Future<bool> _requestPermissions() async {
+    final permissions = <Permission>[Permission.microphone];
+    if (widget.video) permissions.add(Permission.camera);
+    final statuses = await permissions.request();
+    return statuses.values.every((status) => status.isGranted);
+  }
+
+  Future<void> _playRingtone() async {
+    try {
+      await _ringtonePlayer.setReleaseMode(ReleaseMode.loop);
+      await _ringtonePlayer.play(AssetSource('audio/call_ringtone.wav'));
+    } on Object {
+      if (mounted) {
+        setState(() => _mediaError = 'Ringtone unavailable on this device.');
+      }
+    }
+  }
+
+  Future<void> _stopStream(MediaStream stream) async {
+    for (final track in [
+      ...stream.getAudioTracks(),
+      ...stream.getVideoTracks()
+    ]) {
+      await track.stop();
+    }
+    await stream.dispose();
+  }
+
+  Future<void> _disposeMedia() async {
+    if (_mediaDisposed) return;
+    _mediaDisposed = true;
+    await _ringtonePlayer.stop();
+    final stream = _localStream;
+    _localStream = null;
+    if (stream != null) await _stopStream(stream);
+    if (_rendererInitialized) await _localRenderer.dispose();
+    await _ringtonePlayer.dispose();
+  }
+
+  void _toggleMic() {
+    final muted = !_muted;
+    for (final track
+        in _localStream?.getAudioTracks() ?? <MediaStreamTrack>[]) {
+      track.enabled = !muted;
+    }
+    setState(() => _muted = muted);
+  }
+
+  void _toggleCamera() {
+    final off = !_cameraOff;
+    for (final track
+        in _localStream?.getVideoTracks() ?? <MediaStreamTrack>[]) {
+      track.enabled = !off;
+    }
+    setState(() => _cameraOff = off);
+  }
 
   Future<void> _addPerson() async {
     final username = await showDialog<String>(
@@ -50,18 +168,24 @@ class _CallScreenState extends State<CallScreen> {
     setState(() => _extraPeers.add(username));
   }
 
-  void _endCall() => setState(() => _ended = true);
+  Future<void> _endCall() async {
+    await _disposeMedia();
+    if (!mounted) return;
+    setState(() => _ended = true);
+  }
 
   @override
   Widget build(BuildContext context) {
-    const colors = AppColors.dark;
+    final colors = Theme.of(context).brightness == Brightness.dark
+        ? AppColors.dark
+        : AppColors.light;
 
     return Scaffold(
       backgroundColor: colors.bgCanvas,
       appBar: AppBar(
         title: Text(_ended ? 'Call ended' : 'Call'),
         backgroundColor: colors.bgCanvas,
-        foregroundColor: Colors.white,
+        foregroundColor: colors.textPrimary,
         elevation: 0,
       ),
       body: Center(
@@ -71,6 +195,17 @@ class _CallScreenState extends State<CallScreen> {
             mainAxisSize: MainAxisSize.min,
             children: [
               const SizedBox(height: AppSpacing.lg),
+              if (_mediaError != null)
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: AppSpacing.md,
+                    vertical: AppSpacing.sm,
+                  ),
+                  child: Text(
+                    _mediaError!,
+                    style: TextStyle(fontSize: 12, color: colors.dangerRed),
+                  ),
+                ),
               _ParticipantGrid(
                 tiles: [
                   _Tile(
@@ -88,8 +223,16 @@ class _CallScreenState extends State<CallScreen> {
                             height: 48,
                             fit: BoxFit.contain,
                           ),
-                    hasVideo: widget.video && !_cameraOff,
+                    hasVideo: widget.video && _mediaReady && !_cameraOff,
                     hasAudio: !_muted,
+                    videoView: widget.video && _mediaReady && !_cameraOff
+                        ? RTCVideoView(
+                            _localRenderer,
+                            mirror: true,
+                            objectFit: RTCVideoViewObjectFit
+                                .RTCVideoViewObjectFitCover,
+                          )
+                        : null,
                   ),
                   _Tile(
                     isMe: false,
@@ -119,6 +262,7 @@ class _CallScreenState extends State<CallScreen> {
                 colors: colors,
                 muted: _muted,
                 cameraOff: _cameraOff,
+                showCamera: widget.video,
                 onMute: _toggleMic,
                 onCamera: _toggleCamera,
                 onAdd: _addPerson,
@@ -176,6 +320,7 @@ class _Tile extends StatelessWidget {
     required this.avatar,
     required this.hasVideo,
     required this.hasAudio,
+    this.videoView,
   });
 
   final bool isMe;
@@ -183,6 +328,7 @@ class _Tile extends StatelessWidget {
   final Widget avatar;
   final bool hasVideo;
   final bool hasAudio;
+  final Widget? videoView;
 
   @override
   Widget build(BuildContext context) {
@@ -202,7 +348,10 @@ class _Tile extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            avatar,
+            if (videoView != null)
+              SizedBox(width: 78, height: 56, child: videoView)
+            else
+              avatar,
             const SizedBox(height: AppSpacing.xs),
             Text(
               username,
@@ -212,14 +361,17 @@ class _Tile extends StatelessWidget {
                 fontWeight: FontWeight.w600,
               ),
             ),
-            if (hasVideo) ...[
-              const SizedBox(width: 4),
-              const Icon(Icons.video_call, size: 12, color: Colors.green),
-            ],
-            if (hasAudio) ...[
-              const SizedBox(width: 4),
-              const Icon(Icons.mic, size: 12, color: Colors.amber),
-            ],
+            if (hasVideo || hasAudio) const SizedBox(height: 2),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (hasVideo)
+                  const Icon(Icons.video_call, size: 12, color: Colors.green),
+                if (hasVideo && hasAudio) const SizedBox(width: 4),
+                if (hasAudio)
+                  const Icon(Icons.mic, size: 12, color: Colors.amber),
+              ],
+            ),
           ],
         ),
       ),
@@ -246,6 +398,7 @@ class _ControlBar extends StatelessWidget {
     required this.colors,
     required this.muted,
     required this.cameraOff,
+    required this.showCamera,
     required this.onMute,
     required this.onCamera,
     required this.onAdd,
@@ -255,6 +408,7 @@ class _ControlBar extends StatelessWidget {
   final AppColors colors;
   final bool muted;
   final bool cameraOff;
+  final bool showCamera;
   final VoidCallback onMute;
   final VoidCallback onCamera;
   final VoidCallback onAdd;
@@ -276,13 +430,15 @@ class _ControlBar extends StatelessWidget {
               colors: colors,
               onTap: onMute,
             ),
-            const SizedBox(width: AppSpacing.md),
-            _ControlButton(
-              icon: cameraOff ? Icons.videocam_off : Icons.videocam,
-              label: 'Camera',
-              colors: colors,
-              onTap: onCamera,
-            ),
+            if (showCamera) ...[
+              const SizedBox(width: AppSpacing.md),
+              _ControlButton(
+                icon: cameraOff ? Icons.videocam_off : Icons.videocam,
+                label: 'Camera',
+                colors: colors,
+                onTap: onCamera,
+              ),
+            ],
             const SizedBox(width: AppSpacing.md),
             _ControlButton(
               icon: Icons.person_add,
@@ -321,20 +477,17 @@ class _ControlButton extends StatelessWidget {
         child: Container(
           padding: const EdgeInsets.symmetric(vertical: AppSpacing.md),
           decoration: BoxDecoration(
-            color: const Color(0xFF161B22),
+            color: colors.bgElevated,
             borderRadius: BorderRadius.circular(AppSpacing.inputRadius),
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, size: 20, color: const Color(0xFF8B949E)),
+              Icon(icon, size: 20, color: colors.textSecondary),
               const SizedBox(height: AppSpacing.xs),
               Text(
                 label,
-                style: const TextStyle(
-                  fontSize: 11,
-                  color: Color(0xFF8B949E),
-                ),
+                style: TextStyle(fontSize: 11, color: colors.textSecondary),
               ),
             ],
           ),

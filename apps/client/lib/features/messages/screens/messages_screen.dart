@@ -41,7 +41,10 @@ class _MessagesScreenState extends ConsumerState<MessagesScreen> {
   }
 
   void _onSearchChanged() {
-    final text = _searchController.text.trim().toLowerCase();
+    final text = _searchController.text
+        .trim()
+        .replaceFirst(RegExp(r'^@+'), '')
+        .toLowerCase();
     _searchDebounce?.cancel();
     _searchDebounce = Timer(const Duration(milliseconds: 300), () {
       if (mounted) setState(() => _search = text);
@@ -58,27 +61,14 @@ class _MessagesScreenState extends ConsumerState<MessagesScreen> {
 
   AsyncValue<List<FollowingUser>> _searchedFollowing(
     AsyncValue<List<FollowingUser>> local,
-    AsyncValue<List<FollowingUser>>? remote,
   ) {
-    if (_search.isEmpty || remote == null) return local;
-    return remote.when(
-      data: (users) {
-        final merged = <String, FollowingUser>{};
-        for (final item in local.valueOrNull ?? const <FollowingUser>[]) {
-          if (item.username.toLowerCase().contains(_search) ||
-              (item.displayName ?? '').toLowerCase().contains(_search)) {
-            merged[item.username.toLowerCase()] = item;
-          }
-        }
-        for (final item in users) {
-          merged[item.username.toLowerCase()] = item;
-        }
-        return AsyncData<List<FollowingUser>>(merged.values.toList());
-      },
-      loading: () => const AsyncLoading<List<FollowingUser>>(),
-      error: (error, stack) =>
-          local.hasValue ? local : AsyncError<List<FollowingUser>>(error, stack),
-    );
+    if (_search.isEmpty || !local.hasValue) return local;
+    final visible = (local.valueOrNull ?? const <FollowingUser>[])
+        .where((item) =>
+            item.username.toLowerCase().contains(_search) ||
+            (item.displayName ?? '').toLowerCase().contains(_search))
+        .toList();
+    return AsyncData<List<FollowingUser>>(visible);
   }
 
   Widget _searchField(AppColors colors) => TextField(
@@ -160,7 +150,13 @@ class _MessagesScreenState extends ConsumerState<MessagesScreen> {
     final searchResults = _search.length >= 2
         ? ref.watch(githubUserSearchProvider(_search))
         : null;
-    final followingValue = _searchedFollowing(following, searchResults);
+    final followingValue = _searchedFollowing(following);
+    final followingNames = (following.valueOrNull ?? const <FollowingUser>[])
+        .map((item) => item.username.toLowerCase())
+        .toSet();
+    final globalUsers = (searchResults?.valueOrNull ?? const <FollowingUser>[])
+        .where((item) => !followingNames.contains(item.username.toLowerCase()))
+        .toList();
 
     return Scaffold(
       backgroundColor: colors.bgCanvas,
@@ -359,6 +355,44 @@ class _MessagesScreenState extends ConsumerState<MessagesScreen> {
                       ];
                     },
                   ),
+                ],
+                if (_search.length >= 2) ...[
+                  const SizedBox(height: AppSpacing.lg),
+                  _SectionHeader(
+                    title: 'Global GitHub Users',
+                    colors: colors,
+                  ),
+                  const SizedBox(height: AppSpacing.xs),
+                  if (searchResults?.isLoading ?? false)
+                    const Padding(
+                      padding: EdgeInsets.all(AppSpacing.md),
+                      child: Center(child: CircularProgressIndicator()),
+                    )
+                  else if (searchResults?.hasError ?? false)
+                    Padding(
+                      padding: const EdgeInsets.all(AppSpacing.md),
+                      child: Text(
+                        'Could not search GitHub users',
+                        style:
+                            TextStyle(fontSize: 12, color: colors.textSecondary),
+                      ),
+                    )
+                  else if (globalUsers.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.all(AppSpacing.md),
+                      child: Text(
+                        'No GitHub users match “$_search”',
+                        style:
+                            TextStyle(fontSize: 12, color: colors.textSecondary),
+                      ),
+                    )
+                  else
+                    for (final user in globalUsers)
+                      _FollowingTile(
+                        item: user,
+                        colors: colors,
+                        onTap: () => _openDm(user.username),
+                      ),
                 ],
               ],
             ),

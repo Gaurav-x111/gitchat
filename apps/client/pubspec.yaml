@@ -24,6 +24,8 @@ dependencies:
   
   # Voice & Video
   flutter_webrtc: ^1.7.0
+  permission_handler: 11.3.1
+  audioplayers: ^6.8.1
   
   # HTTP & WebSockets
   dio: ^5.7.0
@@ -71,3 +73,4 @@ flutter:
   assets:
     - assets/images/gitchat-logo.svg
     - assets/images/gitchat_logo.png
+    - assets/audio/call_ringtone.wav

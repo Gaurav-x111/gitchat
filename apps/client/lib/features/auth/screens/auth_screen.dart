@@ -1,7 +1,6 @@
 // apps/client/lib/features/auth/screens/auth_screen.dart
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_svg/flutter_svg.dart';
-import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/theme/app_spacing.dart';
@@ -16,27 +15,13 @@ class AuthScreen extends ConsumerStatefulWidget {
 }
 
 class _AuthScreenState extends ConsumerState<AuthScreen> {
-  final _usernameController = TextEditingController();
-
-  @override
-  void dispose() {
-    _usernameController.dispose();
-    super.dispose();
-  }
-
   Future<void> _signInGitHub() async {
     await ref.read(authNotifierProvider.notifier).signInWithGitHub();
-  }
-
-  Future<void> _signInDev(String username) async {
-    await ref.read(authNotifierProvider.notifier).signInAsDev(username);
-    if (mounted) context.go('/messages');
   }
 
   @override
   Widget build(BuildContext context) {
     final auth = ref.watch(authNotifierProvider);
-    final devAccounts = ref.watch(devAccountsProvider);
     final colors = Theme.of(context).brightness == Brightness.dark
         ? AppColors.dark
         : AppColors.light;
@@ -106,39 +91,6 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                       ),
                     ),
                   ),
-                  if (devAccounts.isNotEmpty) ...[
-                    const SizedBox(height: AppSpacing.xl),
-                    _Divider(colors: colors),
-                    const SizedBox(height: AppSpacing.xl),
-                    Text(
-                      'Dev accounts (debug only)',
-                      style: Theme.of(context).textTheme.labelMedium,
-                    ),
-                    const SizedBox(height: AppSpacing.sm),
-                    Wrap(
-                      spacing: AppSpacing.sm,
-                      runSpacing: AppSpacing.sm,
-                      children: [
-                        for (final account in devAccounts)
-                          OutlinedButton(
-                            onPressed: loading ? null : () => _signInDev(account),
-                            child: Text('@$account'),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: AppSpacing.md),
-                    TextField(
-                      controller: _usernameController,
-                      textInputAction: TextInputAction.done,
-                      onSubmitted: (value) => _signInDev(value),
-                      decoration: InputDecoration(
-                        hintText: 'Custom dev username',
-                        prefixText: '@',
-                        prefixStyle: TextStyle(color: colors.textSecondary),
-                        isDense: true,
-                      ),
-                    ),
-                  ],
                   const SizedBox(height: AppSpacing.xl),
                   Text(
                     'Your messages stay peer-to-peer. No paid infrastructure, ever.',
@@ -153,23 +105,6 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
       ),
     );
   }
-}
-
-class _Divider extends StatelessWidget {
-  const _Divider({required this.colors});
-  final AppColors colors;
-
-  @override
-  Widget build(BuildContext context) => Row(
-        children: [
-          Expanded(child: Divider(color: colors.borderSubtle, height: 1)),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: AppSpacing.md),
-            child: Text('or', style: Theme.of(context).textTheme.bodySmall),
-          ),
-          Expanded(child: Divider(color: colors.borderSubtle, height: 1)),
-        ],
-      );
 }
 
 class _ErrorBanner extends StatelessWidget {

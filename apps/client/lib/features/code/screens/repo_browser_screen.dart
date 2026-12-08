@@ -143,7 +143,7 @@ class _RepoBrowserScreenState extends ConsumerState<RepoBrowserScreen> {
         backgroundColor: colors.bgSurface,
         foregroundColor: colors.textPrimary,
       ),
-      body: Padding(
+      body: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -161,41 +161,40 @@ class _RepoBrowserScreenState extends ConsumerState<RepoBrowserScreen> {
                 horizontal: AppSpacing.md,
                 vertical: AppSpacing.sm,
               ),
-                child: SingleChildScrollView(
+              child: SingleChildScrollView(
                 scrollDirection: Axis.horizontal,
                 child: Row(
-                children: [
-                  TextButton(
-                    onPressed: () => setState(() {
-                      _path = '';
-                      _file = null;
-                    }),
-                    child: Text(widget.owner),
-                  ),
-                  const Text('/'),
-                  TextButton(
-                    onPressed: () => _goToSegment(0),
-                    child: Text(widget.name),
-                  ),
-                  for (var i = 0; i < segments.length; i++) ...[
+                  children: [
+                    TextButton(
+                      onPressed: () => setState(() {
+                        _path = '';
+                        _file = null;
+                      }),
+                      child: Text(widget.owner),
+                    ),
                     const Text('/'),
                     TextButton(
-                      onPressed: () => _goToSegment(i + 1),
-                      child: Text(segments[i]),
+                      onPressed: () => _goToSegment(0),
+                      child: Text(widget.name),
                     ),
+                    for (var i = 0; i < segments.length; i++) ...[
+                      const Text('/'),
+                      TextButton(
+                        onPressed: () => _goToSegment(i + 1),
+                        child: Text(segments[i]),
+                      ),
+                    ],
+                    if (_file != null) ...[
+                      const Text('/'),
+                      Text(_file!.split('/').last),
+                    ],
                   ],
-                  if (_file != null) ...[
-                    const Text('/'),
-                    Text(_file!.split('/').last),
-                  ],
-                ],
                 ),
               ),
             ),
-          Divider(height: 1, color: colors.borderSubtle),
-          Expanded(
-            child: _file != null
-                ? SingleChildScrollView(
+            Divider(height: 1, color: colors.borderSubtle),
+            _file != null
+                ? Padding(
                     padding: const EdgeInsets.all(AppSpacing.md),
                     child: SelectableText(
                       _fileContent.isEmpty ? 'Loading…' : _fileContent,
@@ -219,12 +218,16 @@ class _RepoBrowserScreenState extends ConsumerState<RepoBrowserScreen> {
                         );
                       }
                       return ListView.builder(
+                        shrinkWrap: true,
+                        physics: const NeverScrollableScrollPhysics(),
                         itemCount: entries.length,
                         itemBuilder: (context, index) {
                           final entry = entries[index];
                           return ListTile(
                             leading: Icon(
-                              entry.isDirectory ? Icons.folder : Icons.description,
+                              entry.isDirectory
+                                  ? Icons.folder
+                                  : Icons.description,
                               color: entry.isDirectory
                                   ? colors.accentBlue
                                   : colors.textSecondary,
@@ -236,9 +239,8 @@ class _RepoBrowserScreenState extends ConsumerState<RepoBrowserScreen> {
                       );
                     },
                   ),
-          ),
-        ],
-      ),
+          ],
+        ),
       ),
       floatingActionButton: _file != null
           ? FloatingActionButton.extended(
