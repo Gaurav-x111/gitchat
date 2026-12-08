@@ -1,4 +1,5 @@
 <div align="center">
+   <img src="./gitchatlogo.svg" alt="GitChat Logo" width="96" />
   <img src="./gitchat-logo.svg" alt="GitChat Logo" width="96" />
   <h1>GitChat</h1>
   <p><strong>Post-Quantum End-to-End Encrypted Developer Command Center &amp; GitHub-Native Workspace</strong></p>
