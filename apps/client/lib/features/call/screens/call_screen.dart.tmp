@@ -1,0 +1,55 @@
+class _ControlButton extends StatelessWidget {
+  const _ControlButton({
+    required this.icon,
+    required this.label,
+    required this.colors,
+    required this.onTap,
+    this.isActive = false,
+    this.danger = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final AppColors colors;
+  final VoidCallback onTap;
+  final bool isActive;
+  final bool danger;
+
+  @override
+  Widget build(BuildContext context) => InkWell(
+    borderRadius: BorderRadius.circular(AppSpacing.inputRadius),
+    onTap: onTap,
+    child: Container(
+      width: 88,
+      padding: const EdgeInsets.symmetric(vertical: AppSpacing.md),
+      decoration: BoxDecoration(
+        color: danger
+            ? const Color(0xFF3F3F46).withValues(alpha: 0.15)
+            : const Color(0xFF161B22),
+        borderRadius: BorderRadius.circular(AppSpacing.inputRadius),
+        border: Border.color: danger ? const Color(0xFFF04747) : Colors.transparent,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon,
+              size: 20,
+              color: danger
+                  ? const Color(0xFFF04747)
+                  : isActive
+                      ? const Color(0xFF00D8A9)
+                      : const Color(0xFF8B949E)),
+          const SizedBox(height: AppSpacing.xs),
+          Text(label,
+              style: TextStyle(
+                  fontSize: 11,
+                  color: danger
+                      ? const Color(0xFFF04747)
+                      : isActive
+                          ? const Color(0xFF00D8A9)
+                          : const Color(0xFF8B949E)),
+        ],
+      ),
+    ),
+  );
+}

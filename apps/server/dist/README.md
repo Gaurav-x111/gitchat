@@ -1,0 +1,1 @@
+This folder contains the built output assets for the worker "gitchat-server" generated at 2026-12-08T06:54:24.585Z.

@@ -1,0 +1,25 @@
+{
+  "name": "gitchat-server",
+  "compatibility_date": "2024-01-01",
+  "main": "src/index.ts",
+  "vars": {
+    "D1_BINDING": "GITCHAT_D1",
+    "MOCK_MODE": "false",
+    "GITHUB_CLIENT_ID": "Ov23liJJuxiNyEPOzard"
+  },
+  "d1_databases": [
+    {
+      "binding": "GITCHAT_D1",
+      "database_name": "gitchat-db",
+      "database_id": "a667b6cb-34ff-4517-91a7-385d9b058369"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "CALL_ROOM", "class_name": "CallRoom" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["CallRoom"] }
+  ]
+}

@@ -1,0 +1,631 @@
+// apps/client/lib/features/settings/screens/settings_screen.dart
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../../core/theme/app_spacing.dart';
+import '../../../core/theme/app_theme.dart';
+import '../../../core/utils/pq_fingerprint.dart';
+import '../../../core/widgets/github_avatar.dart';
+import '../../../src/rust/core_service.dart';
+import '../../di/providers.dart';
+import '../../di/pq_providers.dart';
+import '../../../engines/backup/github_backup_provider.dart';
+import '../../../engines/backup/google_drive_backup_provider.dart';
+import '../../../engines/backup/local_backup_provider.dart';
+
+class SettingsScreen extends ConsumerWidget {
+  const SettingsScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final settings = ref.watch(settingsNotifierProvider);
+    final auth = ref.watch(authNotifierProvider);
+    final github = ref.watch(githubBackupProvider);
+    final local = ref.watch(localBackupProvider);
+    final drive = ref.watch(googleDriveBackupProvider);
+    final colors = Theme.of(context).brightness == Brightness.dark
+        ? AppColors.dark
+        : AppColors.light;
+
+    return Scaffold(
+      backgroundColor: colors.bgCanvas,
+      appBar: AppBar(
+      title: const Text('Settings'),
+      leading: IconButton(
+        icon: const Icon(Icons.arrow_back),
+        onPressed: () => context.canPop() ? context.pop() : context.go('/messages'),
+      ),
+    ),
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: AppSpacing.feedMaxWidth),
+          child: SingleChildScrollView(
+            padding: EdgeInsets.symmetric(
+              horizontal: pagePadding(context),
+              vertical: AppSpacing.xl,
+            ),
+            child: Column(
+              children: [
+                _Section(
+                  title: 'ACCOUNT',
+                  colors: colors,
+                  children: [
+                    _AccountTile(
+                      username: auth.user?.username ?? 'devuser',
+                      avatarUrl: auth.user?.avatarUrl ?? '',
+                      colors: colors,
+                    ),
+                    ref.watch(pqIdentityProvider).when(
+                          data: (identity) => _IdentityCard(
+                            identity: identity,
+                            colors: colors,
+                          ),
+                          loading: () => const Padding(
+                            padding: EdgeInsets.all(AppSpacing.md),
+                            child: LinearProgressIndicator(),
+                          ),
+                          error: (error, _) => Padding(
+                            padding: const EdgeInsets.all(AppSpacing.md),
+                            child: Text(
+                              'Identity unavailable: $error',
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ),
+                        ),
+                    _Tile(
+                      icon: Icons.logout_outlined,
+                      title: 'Sign out',
+                      subtitle: 'Return to the sign-in screen',
+                      colors: colors,
+                      onTap: () async {
+                        await ref.read(authNotifierProvider.notifier).signOut();
+                        if (context.mounted) context.go('/auth');
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AppSpacing.xl),
+                _Section(
+                  title: 'P2P NETWORK',
+                  colors: colors,
+                  children: [
+                    _Tile(
+                      icon: Icons.link_outlined,
+                      title: 'Node status',
+                      subtitle: 'iroh endpoint is ready to connect',
+                      colors: colors,
+                      onTap: () {},
+                    ),
+                    _SwitchTile(
+                      icon: Icons.bolt_outlined,
+                      title: 'Auto-connect on startup',
+                      subtitle: 'Join the P2P network when the app launches',
+                      value: settings.autoConnectP2P,
+                      colors: colors,
+                      onChanged: (value) => ref
+                          .read(settingsNotifierProvider.notifier)
+                          .setAutoConnectP2P(value),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AppSpacing.xl),
+                _Section(
+                  title: 'BACKUPS',
+                  colors: colors,
+                  children: [
+                    _Tile(
+                      icon: Icons.cloud_outlined,
+                      title: 'GitHub repository',
+                      subtitle: github.isConfigured
+                          ? 'Token saved · ${github.statusMessage}'
+                          : 'Export chat history to a private repo',
+                      colors: colors,
+                      badge: null,
+                      onTap: () => _showGitHubDialog(context, ref, github),
+                    ),
+                    _SwitchTile(
+                      icon: Icons.toggle_on_outlined,
+                      title: 'Enable GitHub backup',
+                      subtitle: 'Use GitHub as the active backup provider',
+                      value:
+                          settings.backupProvider == GitHubBackupProvider.providerId,
+                      colors: colors,
+                      onChanged: (value) => ref
+                          .read(settingsNotifierProvider.notifier)
+                          .setBackupProvider(
+                              value ? GitHubBackupProvider.providerId : null),
+                    ),
+                    _Tile(
+                      icon: Icons.drive_file_move_outlined,
+                      title: 'Google Drive',
+                      subtitle: 'Sync an archive to drive.appdata',
+                      colors: colors,
+                      onTap: () => _showDriveStatus(context, drive),
+                    ),
+                    _SwitchTile(
+                      icon: Icons.toggle_on_outlined,
+                      title: 'Enable Google Drive backup',
+                      subtitle: 'Use Google Drive as the active backup provider',
+                      value: settings.backupProvider ==
+                          GoogleDriveBackupProvider.providerId,
+                      colors: colors,
+                      onChanged: (value) => ref
+                          .read(settingsNotifierProvider.notifier)
+                          .setBackupProvider(value
+                              ? GoogleDriveBackupProvider.providerId
+                              : null),
+                    ),
+                    _Tile(
+                      icon: Icons.folder_zip_outlined,
+                      title: 'Local encrypted ZIP',
+                      subtitle: local.lastResult?.success == true
+                          ? local.statusMessage
+                          : 'Export or restore an encrypted archive',
+                      colors: colors,
+                      onTap: () => _showLocalBackupDialog(context, local),
+                    ),
+                    _SwitchTile(
+                      icon: Icons.toggle_on_outlined,
+                      title: 'Enable local backup',
+                      subtitle: 'Use the local encrypted archive as the active provider',
+                      value:
+                          settings.backupProvider == LocalBackupProvider.providerId,
+                      colors: colors,
+                      onChanged: (value) => ref
+                          .read(settingsNotifierProvider.notifier)
+                          .setBackupProvider(
+                              value ? LocalBackupProvider.providerId : null),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AppSpacing.xl),
+                _Section(
+                  title: 'APPEARANCE',
+                  colors: colors,
+                  children: [
+                    _SwitchTile(
+                      icon: Icons.dark_mode_outlined,
+                      title: 'Dark mode',
+                      subtitle: 'GitHub Dark Dimmed theme',
+                      value: settings.isDarkMode,
+                      colors: colors,
+                      onChanged: (value) => ref
+                          .read(settingsNotifierProvider.notifier)
+                          .setDarkMode(value),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AppSpacing.xl),
+                _Section(
+                  title: 'ABOUT',
+                  colors: colors,
+                  children: [
+                    _Tile(
+                      icon: Icons.info_outline,
+                      title: 'Version',
+                      subtitle: '0.1.0 · Phase 2 UI',
+                      colors: colors,
+                      onTap: () {},
+                    ),
+                    _Tile(
+                      icon: Icons.privacy_tip_outlined,
+                      title: 'Privacy',
+                      subtitle: 'Peer-to-peer by default, zero paid servers',
+                      colors: colors,
+                      onTap: () {},
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AppSpacing.xl),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  static void _showSnack(BuildContext context, String message) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  static Future<void> _showGitHubDialog(
+    BuildContext context,
+    WidgetRef ref,
+    GitHubBackupProvider provider,
+  ) async {
+    final controller = TextEditingController(text: provider.token ?? '');
+    String? updateMessage;
+    final action = await showDialog<int>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('GitHub backup'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Paste a GitHub personal access token with repo scope. '
+              'It is stored only on this device.',
+            ),
+            const SizedBox(height: AppSpacing.md),
+            TextField(
+              controller: controller,
+              obscureText: true,
+              decoration: const InputDecoration(
+                labelText: 'Personal access token',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(0),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () async {
+              final result = await provider.updateHistory();
+              updateMessage = result.message ??
+                  (result.success ? 'History updated.' : 'Update failed.');
+              if (dialogContext.mounted) Navigator.of(dialogContext).pop(2);
+            },
+            child: const Text('Update history'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(1),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    final token = controller.text;
+    controller.dispose();
+    if (action == 1) {
+      final result = await provider.saveToken(token);
+      ref.invalidate(githubBackupProvider);
+      if (context.mounted) {
+        _showSnack(context, result.message ?? 'GitHub token saved.');
+      }
+    } else if (action == 2) {
+      ref.invalidate(githubBackupProvider);
+      if (context.mounted) {
+        _showSnack(context, updateMessage ?? 'History update finished.');
+      }
+    }
+  }
+
+  static Future<void> _showLocalBackupDialog(
+    BuildContext context,
+    LocalBackupProvider provider,
+  ) async {
+    final passphrase = TextEditingController(text: provider.passphrase);
+    final path = TextEditingController(text: provider.outputFile);
+    final action = await showDialog<int>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Local encrypted ZIP'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: passphrase,
+              obscureText: true,
+              decoration: const InputDecoration(
+                labelText: 'Passphrase',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: AppSpacing.md),
+            TextField(
+              controller: path,
+              decoration: const InputDecoration(
+                labelText: 'Archive path (optional)',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(0),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(2),
+            child: const Text('Restore'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(1),
+            child: const Text('Export'),
+          ),
+        ],
+      ),
+    );
+    final secret = passphrase.text;
+    final target = path.text.trim();
+    passphrase.dispose();
+    path.dispose();
+    if (action == null || action == 0) return;
+
+    final result = action == 1
+        ? await provider.exportBackup(
+            passphrase: secret,
+            outputFile: target.isEmpty ? null : target,
+          )
+        : await provider.restoreBackup(
+            passphrase: secret,
+            backupFile: target.isEmpty ? null : target,
+          );
+    if (context.mounted) {
+      _showSnack(context, result.message ?? 'Local backup finished.');
+    }
+  }
+
+  static void _showDriveStatus(
+    BuildContext context,
+    GoogleDriveBackupProvider provider,
+  ) {
+    _showSnack(
+      context,
+      provider.statusMessage.isEmpty
+          ? GoogleDriveBackupProvider.notConfiguredMessage
+          : provider.statusMessage,
+    );
+  }
+}
+
+class _IdentityCard extends StatelessWidget {
+  const _IdentityCard({required this.identity, required this.colors});
+
+  final IdentityInfo identity;
+  final AppColors colors;
+
+  @override
+  Widget build(BuildContext context) {
+    final hasIdentity = identity.nodeId.isNotEmpty;
+    final pq = identity.pqEnabled && identity.mlkem768PublicKeyB64.isNotEmpty;
+    return Padding(
+      padding: const EdgeInsets.all(AppSpacing.md),
+      child: Row(
+        children: [
+          Icon(
+            pq ? Icons.verified_outlined : Icons.key_outlined,
+            size: 20,
+            color: pq ? const Color(0xFF3FB950) : colors.textSecondary,
+          ),
+          const SizedBox(width: AppSpacing.md),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  hasIdentity ? 'Identity & encryption' : 'No native PQ identity',
+                  style: Theme.of(context).textTheme.bodyMedium,
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  hasIdentity
+                      ? 'iroh ${truncateKey(identity.nodeId, head: 10, tail: 6)}'
+                      : 'Web fallback · HTTP inbox only',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                if (pq)
+                  Text(
+                    'ML-KEM-768 ${pqFingerprint(identity.mlkem768PublicKeyB64)}',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+              ],
+            ),
+          ),
+          IconButton(
+            tooltip: 'Copy public key',
+            icon: const Icon(Icons.copy_outlined, size: 18),
+            onPressed: hasIdentity
+                ? () async {
+                    final value = pq
+                        ? identity.mlkem768PublicKeyB64
+                        : identity.x25519PublicKeyB64;
+                    await Clipboard.setData(ClipboardData(text: value));
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Public key copied')),
+                      );
+                    }
+                  }
+                : null,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _Section extends StatelessWidget {
+  const _Section({
+    required this.title,
+    required this.colors,
+    required this.children,
+  });
+
+  final String title;
+  final AppColors colors;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(
+                left: AppSpacing.md, bottom: AppSpacing.sm),
+            child: Text(title, style: Theme.of(context).textTheme.labelSmall),
+          ),
+          Container(
+            decoration: BoxDecoration(
+              color: colors.bgSurface,
+              borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
+              border: Border.all(color: colors.borderSubtle),
+            ),
+            child: Column(children: children),
+          ),
+        ],
+      );
+}
+
+class _AccountTile extends StatelessWidget {
+  const _AccountTile({
+    required this.username,
+    required this.avatarUrl,
+    required this.colors,
+  });
+
+  final String username;
+  final String avatarUrl;
+  final AppColors colors;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.all(AppSpacing.md),
+        child: Row(
+          children: [
+            GithubAvatar(
+              username: username,
+              url: avatarUrl,
+              radius: 22,
+              backgroundColor: colors.bgElevated,
+            ),
+            const SizedBox(width: AppSpacing.md),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('@$username',
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleSmall),
+                  const SizedBox(height: 2),
+                  Text('Signed in with GitHub',
+                      style: Theme.of(context).textTheme.bodySmall),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+}
+
+class _Tile extends StatelessWidget {
+  const _Tile({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.colors,
+    required this.onTap,
+    this.badge,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final AppColors colors;
+  final VoidCallback onTap;
+  final String? badge;
+
+  @override
+  Widget build(BuildContext context) => Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          hoverColor: colors.bgElevated,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+                horizontal: AppSpacing.md, vertical: AppSpacing.md),
+            child: Row(
+              children: [
+                Icon(icon, size: 20, color: colors.textSecondary),
+                const SizedBox(width: AppSpacing.md),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(title,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodyMedium),
+                      const SizedBox(height: 2),
+                      Text(subtitle,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodySmall),
+                    ],
+                  ),
+                ),
+                if (badge != null)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: AppSpacing.sm, vertical: AppSpacing.xs),
+                    decoration: BoxDecoration(
+                      color: colors.bgElevated,
+                      borderRadius: BorderRadius.circular(AppSpacing.sm),
+                      border: Border.all(color: colors.borderSubtle),
+                    ),
+                    child: Text(badge!,
+                        style: TextStyle(
+                            fontSize: 10, color: colors.textSecondary)),
+                  ),
+                const SizedBox(width: AppSpacing.sm),
+                Icon(Icons.chevron_right, size: 18, color: colors.textSecondary),
+              ],
+            ),
+          ),
+        ),
+      );
+}
+
+class _SwitchTile extends StatelessWidget {
+  const _SwitchTile({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.value,
+    required this.colors,
+    required this.onChanged,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final bool value;
+  final AppColors colors;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.symmetric(
+            horizontal: AppSpacing.md, vertical: AppSpacing.sm),
+        child: Row(
+          children: [
+            Icon(icon, size: 20, color: colors.textSecondary),
+            const SizedBox(width: AppSpacing.md),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(title,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodyMedium),
+                  const SizedBox(height: 2),
+                  Text(subtitle,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall),
+                ],
+              ),
+            ),
+            Switch(value: value, onChanged: onChanged),
+          ],
+        ),
+      );
+}

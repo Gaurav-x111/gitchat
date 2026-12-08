@@ -1,0 +1,521 @@
+// apps/client/lib/features/profile/widgets/user_profile_sheet.dart
+import 'dart:async';
+
+import 'package:dio/dio.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+import '../../../core/theme/app_spacing.dart';
+import '../../../core/theme/app_theme.dart';
+import '../../../core/widgets/github_avatar.dart';
+import '../../code/widgets/github_readme_card.dart';
+import '../../di/pq_providers.dart';
+import '../../di/providers.dart';
+import 'github_contribution_card.dart';
+
+void showUserProfile(BuildContext context, WidgetRef ref, String username) {
+  if (username.isEmpty) return;
+  final router = GoRouter.of(context);
+  showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: AppColors.dark.bgCanvas,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(
+        top: Radius.circular(AppSpacing.cardRadius),
+      ),
+    ),
+    builder: (sheetContext) => DraggableScrollableSheet(
+      expand: false,
+      initialChildSize: 0.9,
+      maxChildSize: 0.95,
+      minChildSize: 0.4,
+      builder: (context, scrollController) => UserProfileSheet(
+        username: username,
+        scrollController: scrollController,
+        onNavigate: (path) {
+          Navigator.of(context).pop();
+          router.go(path);
+        },
+        onPush: (path) {
+          Navigator.of(context).pop();
+          router.push(path);
+        },
+      ),
+    ),
+  );
+}
+
+class UserProfileSheet extends ConsumerWidget {
+  const UserProfileSheet({
+    super.key,
+    required this.username,
+    required this.scrollController,
+    required this.onNavigate,
+    required this.onPush,
+  });
+
+  final String username;
+  final ScrollController scrollController;
+  final ValueChanged<String> onNavigate;
+  final ValueChanged<String> onPush;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final colors = Theme.of(context).brightness == Brightness.dark
+        ? AppColors.dark
+        : AppColors.light;
+    final profile = ref.watch(githubProfileProvider(username));
+    final socials = ref.watch(githubSocialAccountsProvider(username));
+    final peer = ref.watch(peerProvider(username));
+
+    return Container(
+      decoration: BoxDecoration(
+        color: colors.bgCanvas,
+        borderRadius: const BorderRadius.vertical(
+          top: Radius.circular(AppSpacing.cardRadius),
+        ),
+      ),
+      child: ListView(
+        controller: scrollController,
+        padding: const EdgeInsets.all(AppSpacing.lg),
+        children: [
+          Center(
+            child: Container(
+              width: 40,
+              height: 4,
+              decoration: BoxDecoration(
+                color: colors.borderSubtle,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+          ),
+          const SizedBox(height: AppSpacing.lg),
+          profile.when(
+            loading: () => const Center(child: CircularProgressIndicator()),
+            error: (error, _) => Text(
+              'Could not load profile: $error',
+              style: TextStyle(color: colors.dangerRed),
+            ),
+            data: (data) {
+              if (data == null) {
+                return Text(
+                  'GitHub profile not found for @$username',
+                  style: TextStyle(color: colors.textSecondary),
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      GithubAvatar(
+                        username: data.username,
+                        url: data.avatar,
+                        radius: 36,
+                        backgroundColor: colors.bgElevated,
+                      ),
+                      const SizedBox(width: AppSpacing.md),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              data.name ?? data.username,
+                              style: TextStyle(
+                                color: colors.textPrimary,
+                                fontSize: 18,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            Text(
+                              '@${data.username}',
+                              style: TextStyle(
+                                color: colors.textSecondary,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (data.bio != null && data.bio!.isNotEmpty) ...[
+                    const SizedBox(height: AppSpacing.md),
+                    Text(
+                      data.bio!,
+                      style: TextStyle(color: colors.textPrimary, fontSize: 13),
+                    ),
+                  ],
+                  if (data.company != null ||
+                      data.location != null ||
+                      data.blog != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: AppSpacing.sm),
+                      child: Wrap(
+                        spacing: AppSpacing.md,
+                        children: [
+                          if (data.company != null)
+                            _Meta(icon: Icons.business, text: data.company!),
+                          if (data.location != null)
+                            _Meta(icon: Icons.location_on_outlined, text: data.location!),
+                          if (data.blog != null)
+                            _Meta(icon: Icons.link, text: data.blog!),
+                        ],
+                      ),
+                    ),
+                  const SizedBox(height: AppSpacing.md),
+                  Row(
+                    children: [
+                      _CountButton(
+                        label: 'followers',
+                        count: data.followers,
+                        colors: colors,
+                        onTap: () => showUserList(
+                          context,
+                          ref,
+                          username,
+                          isFollowers: true,
+                        ),
+                      ),
+                      const SizedBox(width: AppSpacing.lg),
+                      _CountButton(
+                        label: 'following',
+                        count: data.following,
+                        colors: colors,
+                        onTap: () => showUserList(
+                          context,
+                          ref,
+                          username,
+                          isFollowers: false,
+                        ),
+                      ),
+                      const Spacer(),
+                      _StatusPill(
+                        text: peer.valueOrNull != null
+                            ? (peer.value!.pqEnabled
+                                ? 'PQ + Classical E2E'
+                                : 'Classical E2E')
+                            : 'Not on GitChat yet',
+                        colors: colors,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: AppSpacing.sm),
+                  Wrap(
+                    spacing: AppSpacing.sm,
+                    children: [
+                      _Badge(
+                        icon: Icons.folder_open,
+                        label: '${data.publicRepos} public repos',
+                        colors: colors,
+                      ),
+                      _Badge(
+                        icon: Icons.code,
+                        label: '${data.publicGists} gists',
+                        colors: colors,
+                      ),
+                      if (data.createdAt != null)
+                        _Badge(
+                          icon: Icons.calendar_today_outlined,
+                          label: 'Joined ${data.createdAt!.year}',
+                          colors: colors,
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: AppSpacing.md),
+                  socials.when(
+                    data: (accounts) => accounts.isEmpty
+                        ? const SizedBox.shrink()
+                        : Wrap(
+                            spacing: AppSpacing.sm,
+                            children: [
+                              for (final account in accounts)
+                                ActionChip(
+                                  avatar: Icon(
+                                    _socialIcon(account.provider),
+                                    size: 14,
+                                    color: colors.accentBlue,
+                                  ),
+                                  label: Text(
+                                    account.username ?? account.provider,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: colors.accentBlue,
+                                    ),
+                                  ),
+                                  onPressed: () {
+                                    final url = Uri.tryParse(account.url);
+                                    if (url != null) {
+                                      unawaited(launchUrl(url,
+                                          mode: LaunchMode.externalApplication));
+                                    }
+                                  },
+                                ),
+                            ],
+                          ),
+                    loading: () => const SizedBox.shrink(),
+                    error: (_, __) => const SizedBox.shrink(),
+                  ),
+                ],
+              );
+            },
+          ),
+          const SizedBox(height: AppSpacing.lg),
+          GitHubReadmeCard(
+            owner: username,
+            repo: username,
+            collapsible: true,
+          ),
+          const SizedBox(height: AppSpacing.lg),
+          GitHubContributionCard(username: username),
+          const SizedBox(height: AppSpacing.lg),
+          Wrap(
+            spacing: AppSpacing.sm,
+            children: [
+              FilledButton.icon(
+                onPressed: () => onNavigate('/messages/dm/${Uri.encodeComponent(username)}'),
+                icon: const Icon(Icons.chat_bubble_outline, size: 16),
+                label: Text('Message @$username'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => onPush(
+                  '/call/${Uri.encodeComponent(username)}?mode=voice',
+                ),
+                icon: const Icon(Icons.call_outlined, size: 16),
+                label: const Text('Voice Call'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => onPush(
+                  '/call/${Uri.encodeComponent(username)}?mode=video',
+                ),
+                icon: const Icon(Icons.videocam_outlined, size: 16),
+                label: const Text('Video Call'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => unawaited(
+                  launchUrl(
+                    Uri.parse('https://github.com/$username'),
+                    mode: LaunchMode.externalApplication,
+                  ),
+                ),
+                icon: const Icon(Icons.open_in_new, size: 16),
+                label: const Text('Open on GitHub'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+void showUserList(
+  BuildContext context,
+  WidgetRef ref,
+  String username, {
+  required bool isFollowers,
+}) {
+  showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: AppColors.dark.bgSurface,
+    builder: (sheetContext) => SizedBox(
+      height: MediaQuery.sizeOf(sheetContext).height * 0.7,
+      child: _UserListSheet(
+        username: username,
+        isFollowers: isFollowers,
+        onTap: (user) {
+          Navigator.of(sheetContext).pop();
+          showUserProfile(sheetContext, ref, user);
+        },
+      ),
+    ),
+  );
+}
+
+class _UserListSheet extends StatelessWidget {
+  const _UserListSheet({
+    required this.username,
+    required this.isFollowers,
+    required this.onTap,
+  });
+
+  final String username;
+  final bool isFollowers;
+  final ValueChanged<String> onTap;
+
+  Future<List<String>> _load() async {
+    try {
+      final response = await Dio().get<dynamic>(
+        'https://api.github.com/users/${Uri.encodeComponent(username)}/'
+        '${isFollowers ? 'followers' : 'following'}?per_page=100',
+        options: Options(headers: {'User-Agent': 'GitChat'}),
+      );
+      final data = response.data;
+      if (data is! List) return const <String>[];
+      return data
+          .whereType<Map>()
+          .map((e) => '${e['login'] ?? ''}')
+          .where((name) => name.isNotEmpty)
+          .toList();
+    } on Object catch (_) {
+      return const <String>[];
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<List<String>>(
+        future: _load(),
+        builder: (context, snapshot) {
+          final users = snapshot.data ?? const <String>[];
+          return Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.all(AppSpacing.lg),
+                child: Text(
+                  isFollowers ? 'Followers' : 'Following',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+              ),
+              Expanded(
+                child: users.isEmpty
+                    ? const Center(child: CircularProgressIndicator())
+                    : ListView.builder(
+                        itemCount: users.length,
+                        itemBuilder: (context, index) => ListTile(
+                          leading: GithubAvatar(
+                            username: users[index],
+                            radius: 20,
+                          ),
+                          title: Text('@${users[index]}'),
+                          onTap: () => onTap(users[index]),
+                        ),
+                      ),
+              ),
+            ],
+          );
+        },
+      );
+}
+
+class _Meta extends StatelessWidget {
+  const _Meta({required this.icon, required this.text});
+
+  final IconData icon;
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 13, color: AppColors.dark.textSecondary),
+          const SizedBox(width: 4),
+          Text(
+            text,
+            style: TextStyle(fontSize: 12, color: AppColors.dark.textSecondary),
+          ),
+        ],
+      );
+}
+
+class _CountButton extends StatelessWidget {
+  const _CountButton({
+    required this.label,
+    required this.count,
+    required this.colors,
+    required this.onTap,
+  });
+
+  final String label;
+  final int count;
+  final AppColors colors;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => InkWell(
+        onTap: onTap,
+        child: Row(
+          children: [
+            Text(
+              '$count',
+              style: TextStyle(
+                color: colors.textPrimary,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(color: colors.textSecondary, fontSize: 12),
+            ),
+          ],
+        ),
+      );
+}
+
+class _StatusPill extends StatelessWidget {
+  const _StatusPill({required this.text, required this.colors});
+
+  final String text;
+  final AppColors colors;
+
+  @override
+  Widget build(BuildContext context) => Container(
+        padding: const EdgeInsets.symmetric(
+          horizontal: AppSpacing.sm,
+          vertical: AppSpacing.xs,
+        ),
+        decoration: BoxDecoration(
+          color: colors.bgElevated,
+          borderRadius: BorderRadius.circular(AppSpacing.xs),
+          border: Border.all(color: colors.borderSubtle),
+        ),
+        child: Text(
+          text,
+          style: TextStyle(color: colors.statusOnline, fontSize: 10),
+        ),
+      );
+}
+
+class _Badge extends StatelessWidget {
+  const _Badge({
+    required this.icon,
+    required this.label,
+    required this.colors,
+  });
+
+  final IconData icon;
+  final String label;
+  final AppColors colors;
+
+  @override
+  Widget build(BuildContext context) => Container(
+        padding: const EdgeInsets.symmetric(
+          horizontal: AppSpacing.sm,
+          vertical: AppSpacing.xs,
+        ),
+        decoration: BoxDecoration(
+          color: colors.bgElevated,
+          borderRadius: BorderRadius.circular(AppSpacing.xs),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 12, color: colors.textSecondary),
+            const SizedBox(width: 4),
+            Text(label, style: TextStyle(fontSize: 10, color: colors.textSecondary)),
+          ],
+        ),
+      );
+}
+
+IconData _socialIcon(String provider) => switch (provider.toLowerCase()) {
+      'linkedin' => Icons.work_outline,
+      'twitter' => Icons.alternate_email,
+      'youtube' => Icons.video_library_outlined,
+      'reddit' => Icons.forum_outlined,
+      _ => Icons.link,
+    };

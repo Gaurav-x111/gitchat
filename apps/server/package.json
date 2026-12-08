@@ -1,0 +1,28 @@
+{
+  "name": "gitchat-server",
+  "version": "1.0.0",
+  "description": "Cloudflare Worker backend for Gitchat - P2P developer messenger",
+  "main": "src/index.ts",
+  "scripts": {
+    "dev": "npx wrangler dev",
+    "build": "npx wrangler build",
+    "deploy": "npx wrangler deploy",
+    "db:migrate": "npx wrangler d1 execute GITCHAT_D1 --file=./src/db/schema.sql"
+  },
+  "dependencies": {
+    "@hono/zod-validator": "^0.4.3",
+    "hono": "^4.13.23",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260702.1",
+    "typescript": "^5.6.3",
+    "wrangler": "^3.97.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC"
+}

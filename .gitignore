@@ -1,0 +1,29 @@
+Gitignore rules
+
+# Build artifacts & dependencies
+**/build/
+**/.dart_tool/
+**/node_modules/
+**/.wrangler/
+.dev.vars*
+.env*
+
+# Build & cache directories
+**/build/
+**/.dart_tool/
+**/.gradle/
+**/target/
+**/node_modules/
+**/.wrangler/
+**/ephemeral/
+
+# Compiled binaries & archives
+*.apk
+*.aab
+*.so
+*.zip
+*.tar.gz
+
+# Local secrets
+.dev.vars*
+.env*
