@@ -1,16 +1,17 @@
-# gitchat-logo.svg
+<div align="center">
+  <img src="./gitchat-logo.svg" alt="GitChat Logo" width="96" />
+  <h1>GitChat</h1>
+  <p><strong>Post-Quantum End-to-End Encrypted Developer Command Center &amp; GitHub-Native Workspace</strong></p>
 
-# GitChat 🎯
-
-<p align="center">
-  <img src="https://img.shields.io/badge/Flutter-3.22%2B-blue.svg?style=for-the-badge&logo=flutter&logoColor=white" alt="Flutter"/>
-  <img src="https://img.shields.io/badge/Dart-3.3%2B-blue.svg?style=for-the-badge&logo=dart&logoColor=white" alt="Dart"/>
-  <img src="https://img.shields.io/badge/Cloudflare%20Workers-Hono-orange.svg?style=for-the-badge&logo=cloudflare&logoColor=white" alt="Cloudflare Workers"/>
-  <img src="https://img.shields.io/badge/Hono- Framework-green.svg?style=for-the-badge" alt="Hono"/>
-  <img src="https://img.shields.io/badge/Cloudflare%20D1-Database-purple.svg?style=for-the-badge&logo=cloudflare&logoColor=white" alt="Cloudflare D1"/>
-  <img src="https://img.shields.io/badge/Hybrid%20E2EE%20(X25519%20%2B%20ML-KEM-768)-🔐-red.svg?style=for-the-badge" alt="Hybrid E2EE"/>
-  <img src="https://img.shields.io/badge/Cross-Platform%20(Linux%20%7C%20Android%20%7C%20iOS%20%7C%20Web)-🌐-teal.svg?style=for-the-badge" alt="Cross-Platform"/>
-</p>
+  <p>
+    <img src="https://img.shields.io/badge/Flutter-3.22%2B-02569B?style=for-the-badge&logo=flutter&logoColor=white" alt="Flutter" />
+    <img src="https://img.shields.io/badge/Dart-3.3%2B-0175C2?style=for-the-badge&logo=dart&logoColor=white" alt="Dart" />
+    <img src="https://img.shields.io/badge/Cloudflare%20Workers-Hono-F38020?style=for-the-badge&logo=cloudflare&logoColor=white" alt="Cloudflare Workers" />
+    <img src="https://img.shields.io/badge/Cloudflare%20D1-Database-7C3AED?style=for-the-badge&logo=cloudflare&logoColor=white" alt="Cloudflare D1" />
+    <img src="https://img.shields.io/badge/Hybrid%20E2EE-X25519%20%2B%20ML--KEM--768-2EA043?style=for-the-badge" alt="Hybrid E2EE" />
+    <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Android%20%7C%20iOS%20%7C%20Web-1F6FEB?style=for-the-badge" alt="Platforms" />
+  </p>
+</div>
 
 <br/>
 
