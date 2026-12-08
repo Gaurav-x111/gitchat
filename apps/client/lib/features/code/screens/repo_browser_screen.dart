@@ -143,7 +143,7 @@ class _RepoBrowserScreenState extends ConsumerState<RepoBrowserScreen> {
         backgroundColor: colors.bgSurface,
         foregroundColor: colors.textPrimary,
       ),
-      body: SingleChildScrollView(
+      body: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -192,7 +192,6 @@ class _RepoBrowserScreenState extends ConsumerState<RepoBrowserScreen> {
                 ),
               ),
             ),
-          ),
           Divider(height: 1, color: colors.borderSubtle),
           Expanded(
             child: _file != null
@@ -239,6 +238,7 @@ class _RepoBrowserScreenState extends ConsumerState<RepoBrowserScreen> {
                   ),
           ),
         ],
+      ),
       ),
       floatingActionButton: _file != null
           ? FloatingActionButton.extended(
