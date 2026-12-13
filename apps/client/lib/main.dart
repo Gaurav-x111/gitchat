@@ -13,7 +13,9 @@ import 'router/app_router.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await AuthService.clearDanglingCalls();
+  // Best-effort OAuth cleanup: don't delay the first frame on a platform
+  // channel round-trip (cold-start jank on low-end devices).
+  unawaited(AuthService.clearDanglingCalls());
   final prefs = await SharedPreferences.getInstance();
   runApp(
     ProviderScope(

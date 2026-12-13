@@ -7,7 +7,9 @@
     "dev": "npx wrangler dev",
     "build": "npx wrangler build",
     "deploy": "npx wrangler deploy",
-    "db:migrate": "npx wrangler d1 execute GITCHAT_D1 --file=./src/db/schema.sql"
+    "db:migrate": "npx wrangler d1 migrations apply gitchat-db --local",
+    "db:migrate:remote": "npx wrangler d1 migrations apply gitchat-db --remote",
+    "test": "node scripts/build-test-bundle.mjs && node --test test/*.test.mjs"
   },
   "dependencies": {
     "@hono/zod-validator": "^0.4.3",

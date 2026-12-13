@@ -12,6 +12,7 @@ import '../../../core/widgets/github_token_dialog.dart';
 import '../../code/screens/repo_browser_screen.dart';
 import '../../di/providers.dart';
 import '../../profile/widgets/user_profile_sheet.dart';
+import '../widgets/star_button.dart';
 
 const _languages = <String>[
   'All',
@@ -24,7 +25,9 @@ const _languages = <String>[
 ];
 
 class ExploreReposScreen extends ConsumerStatefulWidget {
-  const ExploreReposScreen({super.key});
+  const ExploreReposScreen({super.key, this.initialQuery = ''});
+
+  final String initialQuery;
 
   @override
   ConsumerState<ExploreReposScreen> createState() => _ExploreReposScreenState();
@@ -32,10 +35,10 @@ class ExploreReposScreen extends ConsumerStatefulWidget {
 
 class _ExploreReposScreenState extends ConsumerState<ExploreReposScreen> {
   String _language = 'All';
-  final TextEditingController _search = TextEditingController();
+  late final TextEditingController _search =
+      TextEditingController(text: widget.initialQuery);
   Timer? _searchDebounce;
-  String _query = '';
-  final Set<String> _starred = <String>{};
+  late String _query = widget.initialQuery;
 
   @override
   void initState() {
@@ -209,7 +212,6 @@ class _ExploreReposScreenState extends ConsumerState<ExploreReposScreen> {
                     itemBuilder: (context, index) {
                       final repo = visible[index];
                       final owner = repo.fullName.split('/').first;
-                      final starred = _starred.contains(repo.fullName);
                       return Card(
                         color: colors.bgSurface,
                         margin: const EdgeInsets.symmetric(
@@ -295,21 +297,7 @@ class _ExploreReposScreenState extends ConsumerState<ExploreReposScreen> {
                           trailing: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              IconButton(
-                                tooltip: starred ? 'Unstar' : 'Star',
-                                icon: Icon(
-                                  starred ? Icons.star : Icons.star_border,
-                                  color:
-                                      starred ? Colors.amber : colors.textSecondary,
-                                ),
-                                onPressed: () => setState(() {
-                                  if (starred) {
-                                    _starred.remove(repo.fullName);
-                                  } else {
-                                    _starred.add(repo.fullName);
-                                  }
-                                }),
-                              ),
+                              StarButton(fullName: repo.fullName, compact: true),
                               IconButton(
                                 tooltip: 'Share to Chat',
                                 icon: Icon(Icons.share_outlined,

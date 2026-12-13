@@ -24,7 +24,6 @@ class Users extends Table {
 @DataClassName('DbOfflineInbox')
 class OfflineInbox extends Table {
   IntColumn get id => integer().autoIncrement()();
-  /// Server-issued 32-hex id; unique so redelivery is deduplicated.
   TextColumn get serverId => text().withDefault(const Constant(''))();
   TextColumn get recipientUsername => text()();
   TextColumn get senderUsername => text()();
@@ -54,13 +53,11 @@ class Messages extends Table {
   IntColumn get chatId => integer()();
   TextColumn get role => text()();
   TextColumn get content => text()();
-  /// Client-generated id used to dedup optimistic and received messages.
   TextColumn get clientMessageId =>
       text().withDefault(const Constant('')).unique()();
   TextColumn get peerUsername =>
       text().withDefault(const Constant('')).nullable()();
   TextColumn get groupId => text().nullable()();
-  /// sending | sent | delivered | failed
   TextColumn get deliveryStatus =>
       text().withDefault(const Constant('delivered'))();
   TextColumn get serverMessageId => text().nullable()();
@@ -71,6 +68,14 @@ class Messages extends Table {
   BoolColumn get isSyncedToGitHub =>
       boolean().withDefault(const Constant(false))();
   IntColumn get createdAt => integer()();
+  // Edit / reply metadata (schema v5). senderClientId is the peer's
+  // clientMessageId embedded in the wire marker on incoming rows, used
+  // to match later edit packets to the original bubble.
+  IntColumn get editedAt => integer().nullable()();
+  TextColumn get replyToClientId => text().nullable()();
+  TextColumn get replyToSender => text().nullable()();
+  TextColumn get replyToSnippet => text().nullable()();
+  TextColumn get senderClientId => text().nullable()();
 }
 
 @DataClassName('DbGroup')
@@ -148,6 +153,66 @@ class PendingMediaQueue extends Table {
   IntColumn get createdAt => integer()();
 }
 
+@DataClassName('DbBot')
+class Bots extends Table {
+  TextColumn get login => text()();
+  TextColumn get displayName => text()();
+  TextColumn get avatarUrl => text().nullable()();
+  TextColumn get supportedCommandsJson =>
+      text().withDefault(const Constant('[]'))();
+  IntColumn get createdAt => integer()();
+
+  @override
+  Set<Column> get primaryKey => {login};
+}
+
+@TableIndex(
+    name: 'bot_threads_user_repo_bot',
+    columns: {#username, #repoId, #botLogin},
+    unique: true)
+@TableIndex(name: 'bot_threads_username_last', columns: {#username, #lastMessageAt})
+@DataClassName('DbBotThread')
+class BotThreads extends Table {
+  TextColumn get id => text()();
+  // Local mirror keyed by GitHub username (server user_id stays server-side).
+  TextColumn get username => text()();
+  IntColumn get repoId => integer()();
+  TextColumn get repoFullName => text()();
+  TextColumn get botLogin => text().references(Bots, #login)();
+  BoolColumn get isMuted => boolean().withDefault(const Constant(false))();
+  IntColumn get unreadCount => integer().withDefault(const Constant(0))();
+  IntColumn get lastReadAt => integer().nullable()();
+  IntColumn get lastMessageAt => integer().nullable()();
+  IntColumn get createdAt => integer()();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
+@TableIndex(
+    name: 'bot_messages_thread_cursor',
+    columns: {#threadId, #createdAt, #id})
+@DataClassName('DbBotMessage')
+class BotMessages extends Table {
+  TextColumn get id => text()();
+  TextColumn get threadId => text().references(BotThreads, #id)();
+  TextColumn get botLogin => text()();
+  TextColumn get repoFullName => text()();
+  TextColumn get kind => text()();
+  TextColumn get title => text().nullable()();
+  TextColumn get url => text().nullable()();
+  IntColumn get number => integer().nullable()();
+  TextColumn get state => text().nullable()();
+  TextColumn get bodyMd => text().nullable()();
+  TextColumn get metaJson => text().nullable()();
+  TextColumn get actionsJson => text().withDefault(const Constant('[]'))();
+  TextColumn get githubEventId => text().nullable()();
+  IntColumn get createdAt => integer()();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
 @DriftDatabase(tables: [
   Users,
   OfflineInbox,
@@ -160,6 +225,9 @@ class PendingMediaQueue extends Table {
   ExploreLikes,
   Mentions,
   PendingMediaQueue,
+  Bots,
+  BotThreads,
+  BotMessages,
 ])
 class AppDatabase extends _$AppDatabase {
   /// Pass a platform-specific executor from the app entry point. Keeping the
@@ -167,16 +235,21 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase(super.executor);
 
   @override
-  int get schemaVersion => 3;
+  int get schemaVersion => 5;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
         onCreate: (m) => m.createAll(),
         onUpgrade: (m, from, to) async {
+          if (from < 1) {
+            // from 0 to 1: original schema
+          }
           if (from < 2) {
+            // from 1 to 2: add mlkem768PublicKeyB64 to users
             await m.addColumn(users, users.mlkem768PublicKeyB64);
           }
           if (from < 3) {
+            // from 2 to 3: add serverId/nonce to offlineInbox + new message columns
             await m.addColumn(offlineInbox, offlineInbox.serverId);
             await m.addColumn(offlineInbox, offlineInbox.nonce);
             await m.addColumn(messages, messages.clientMessageId);
@@ -191,6 +264,27 @@ class AppDatabase extends _$AppDatabase {
             await m.createIndex(messagesPeerCreated);
             await m.createIndex(messagesGroupCreated);
             await m.createIndex(messagesPending);
+          }
+          if (from < 4) {
+            // from 3 to 4: GitHub Bots local mirror (bot_threads/bot_messages
+            // plus the bots registry cache). Server-only tables (installations,
+            // user_repo_links, bot_tokens, webhook_deliveries) deliberately have
+            // no client copy: live delivery is a server concern and tokens must
+            // never be stored on the client. Existing rows are untouched.
+            await m.createTable(bots);
+            await m.createTable(botThreads);
+            await m.createTable(botMessages);
+            await m.createIndex(botThreadsUserRepoBot);
+            await m.createIndex(botThreadsUsernameLast);
+            await m.createIndex(botMessagesThreadCursor);
+          }
+          if (from < 5) {
+            // from 4 to 5: message edit/reply metadata.
+            await m.addColumn(messages, messages.editedAt);
+            await m.addColumn(messages, messages.replyToClientId);
+            await m.addColumn(messages, messages.replyToSender);
+            await m.addColumn(messages, messages.replyToSnippet);
+            await m.addColumn(messages, messages.senderClientId);
           }
         },
       );

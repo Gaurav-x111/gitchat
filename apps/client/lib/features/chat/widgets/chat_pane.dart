@@ -1,6 +1,6 @@
 // apps/client/lib/features/chat/widgets/chat_pane.dart
-import 'package:dio/dio.dart' show Dio, DioException, Options;
-import 'package:flutter/services.dart';
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -9,6 +9,7 @@ import '../../../core/theme/app_spacing.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/local_media.dart';
 import '../../../core/utils/pq_fingerprint.dart';
+import '../../../core/widgets/edit_text_dialog.dart';
 import '../../../core/widgets/github_avatar.dart';
 import '../../../core/widgets/local_media_image.dart';
 import '../../../core/widgets/message_body.dart';
@@ -18,7 +19,10 @@ import '../../../features/auth/models/user.dart';
 import '../../di/message_providers.dart';
 import '../../di/providers.dart';
 import '../../di/pq_providers.dart';
+import '../../profile/widgets/chat_status_sheet.dart';
 import '../../profile/widgets/user_profile_sheet.dart';
+import '../chat_prefs.dart';
+import 'chat_media_sheet.dart';
 
 /// Shared chat surface used by the standalone route and desktop master-detail
 /// pane. Messages and delivery state come from the Drift-backed repository.
@@ -27,12 +31,10 @@ class ChatPane extends ConsumerStatefulWidget {
     super.key,
     required this.username,
     this.embedded = false,
-    this.initialCommand = '',
   });
 
   final String username;
   final bool embedded;
-  final String initialCommand;
 
   @override
   ConsumerState<ChatPane> createState() => _ChatPaneState();
@@ -40,154 +42,89 @@ class ChatPane extends ConsumerStatefulWidget {
 
 class _ChatPaneState extends ConsumerState<ChatPane> {
   final _controller = TextEditingController();
+  final _scrollController = ScrollController();
+  final _searchController = TextEditingController();
+  final Map<String, GlobalKey> _messageKeys = <String, GlobalKey>{};
   LocalMedia? _pendingMedia;
-
-  @override
-  void initState() {
-    super.initState();
-    if (widget.initialCommand.isNotEmpty) {
-      _controller.text = widget.initialCommand;
-      _controller.selection =
-          TextSelection.collapsed(offset: _controller.text.length);
-    }
-  }
+  DbMessage? _replyTo;
+  bool _showSearch = false;
+  String _searchQuery = '';
+  bool _pruneScheduled = false;
 
   @override
   void dispose() {
     _controller.dispose();
+    _scrollController.dispose();
+    _searchController.dispose();
     super.dispose();
   }
 
-  bool _isGitHubBot() => widget.username.toLowerCase() == 'github';
+  GlobalKey _keyFor(String id) =>
+      _messageKeys.putIfAbsent(id, () => GlobalKey());
 
   Future<void> _send() async {
     final text = _controller.text.trim();
     final media = _pendingMedia;
     if (text.isEmpty && media == null) return;
     final content = media == null ? text : '$text\n${media.dataUri}';
-    final isGitHubBot = _isGitHubBot();
-
-    if (isGitHubBot) {
-      // Execute command immediately — never queue.
-      final command = text.trim().toLowerCase();
-      // Fire-and-forget: attempt server first, then client-side fallback.
-      _executeGitHubBotCommand(command);
-      // Still clear the composer so the UI updates.
-      _controller.clear();
-      _pendingMedia = null;
-      if (mounted) setState(() {});
-      return;
-    }
-
     final repo = ref.read(chatRepositoryProvider).valueOrNull;
     if (repo == null) {
       _error('Sign in before sending messages');
       return;
     }
+    final reply = _replyTo;
     try {
-      await repo.send(recipientUsername: widget.username, content: content);
+      await repo.send(
+        recipientUsername: widget.username,
+        content: content,
+        replyToClientId: reply == null ? null : _visibleId(reply),
+        replyToSender: reply == null
+            ? null
+            : reply.role == 'sender'
+                ? (ref.read(authNotifierProvider).user?.username ?? 'You')
+                : widget.username,
+        replyToSnippet: reply == null ? null : _snippetOf(reply.content),
+      );
+      _controller.clear();
+      if (reply != null && mounted) setState(() => _replyTo = null);
     } on Object catch (e) {
       _error('Could not queue message: $e');
     }
   }
 
-  void _executeGitHubBotCommand(String command) async {
-    final dio = ref.read(githubApiDioProvider);
-    final username = ref.read(authNotifierProvider).user?.username ?? '';
-    try {
-      await dio.post<Map<String, dynamic>>('/bot/command', data: {'command': command});
-    } on DioException catch (_) {
-      // Client-side fallback: execute the command directly against GitHub API.
-      await _executeGitHubBotCommandClientSide(command, dio, username);
-    }
+  /// Id the peer knows this message by (own client id, or the sender
+  /// client id embedded in an incoming row's wire marker).
+  static String _visibleId(DbMessage m) => m.role == 'sender'
+      ? m.clientMessageId
+      : (m.senderClientId ?? m.clientMessageId);
+
+  static String _snippetOf(String content) {
+    final mediaAt = content.indexOf('\ndata:image');
+    final text = mediaAt >= 0 ? content.substring(0, mediaAt) : content;
+    final oneLine = text.replaceAll('\n', ' ').trim();
+    return oneLine.length > 120 ? oneLine.substring(0, 120) : oneLine;
   }
 
-  Future<void> _executeGitHubBotCommandClientSide(
-      String command, Dio dio, String username) async {
-    try {
-      if (command == '/repos') {
-        final response = await dio.get<dynamic>(
-          'https://api.github.com/user/repos?per_page=10',
-          options: Options(headers: {'User-Agent': 'GitChat'}),
-        );
-        final List<dynamic> repos = response.data ?? [];
-        // TODO: render interactive bot cards with Browse Code + Check Workflows buttons
-        // For now, show a snack with repo names
-        if (!mounted) return;
-        final names = repos
-            .where((r) => r['name'] is String)
-            .map((r) => (r['name'] as String))
-            .toList()
-            .take(5)
-            .join(', ');
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Your repos: $names')),
-        );
-      } else if (command.startsWith('/workflows')) {
-        final parts = command.split(' ');
-        final repo = parts.length > 1 ? parts[1] : '${username}/gitchat';
-        final response = await dio.get<dynamic>(
-          'https://api.github.com/repos/${repo}/actions/runs?per_page=5',
-          options: Options(headers: {'User-Agent': 'GitChat'}),
-        );
-        final runs = (response.data?['workflow_runs'] as List?) ?? [];
-        if (!mounted) return;
-        final runStrings = runs
-            .map((r) => '${r['status']}: ${r['head_branch']} — ${r['head_commit']['message']}')
-            .take(3)
-            .join('\n');
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Recent workflow runs for $repo:\n$runStrings')),
-        );
-      } else if (command.startsWith('/prs')) {
-        final parts = command.split(' ');
-        final repo = parts.length > 1 ? parts[1] : '${username}/gitchat';
-        final response = await dio.get<dynamic>(
-          'https://api.github.com/repos/${repo}/pulls?state=open&per_page=5',
-          options: Options(headers: {'User-Agent': 'GitChat'}),
-        );
-        final prs = response.data is List ? List.from(response.data) : [];
-        if (!mounted) return;
-        final prNames = prs
-            .where((p) => p['title'] is String)
-            .map((p) => p['title'] as String)
-            .take(3)
-            .join(', ');
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Open PRs for $repo: $prNames')),
-        );
-      } else if (command.startsWith('/issues')) {
-        final parts = command.split(' ');
-        final repo = parts.length > 1 ? parts[1] : '${username}/gitchat';
-        final response = await dio.get<dynamic>(
-          'https://api.github.com/repos/${repo}/issues?state=open&per_page=5',
-          options: Options(headers: {'User-Agent': 'GitChat'}),
-        );
-        final issues = response.data is List ? List.from(response.data) : [];
-        if (!mounted) return;
-        final issueNames = issues
-            .where((i) => i['title'] is String)
-            .map((i) => i['title'] as String)
-            .take(3)
-            .join(', ');
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Open issues for $repo: $issueNames')),
-        );
-      } else if (command == '/help') {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text(
-            'Supported @github bot commands:\n'
-            '/repos - List your repositories\n'
-            '/workflows [owner/repo] - List recent workflow runs\n'
-            '/prs [owner/repo] - List open pull requests\n'
-            '/issues [owner/repo] - List open issues\n'
-            '/help - Show this help guide',
-          )),
-        );
-      }
-    } catch (_) {
-      // Silently fall back — no UI breakage.
+  Future<void> _showEditDialog(DbMessage message) async {
+    final mediaAt = message.content.indexOf('\ndata:image');
+    final mediaSuffix =
+        mediaAt >= 0 ? message.content.substring(mediaAt) : '';
+    final head = mediaAt >= 0
+        ? message.content.substring(0, mediaAt)
+        : message.content;
+    final edited = await showEditTextDialog(
+      context,
+      title: 'Edit message',
+      initial: head,
+      hint: 'Message',
+    );
+    if (edited == null || edited.isEmpty || !mounted) return;
+    final repo = ref.read(chatRepositoryProvider).valueOrNull;
+    if (repo == null) {
+      _error('Sign in before editing messages');
+      return;
     }
+    await repo.editMessage(message.clientMessageId, '$edited$mediaSuffix');
   }
 
   Future<void> _pickMedia() async {
@@ -215,23 +152,62 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
         const ConnectivityState();
     final online = connectivity.isOnline;
     final peer = ref.watch(peerProvider(widget.username)).value;
-    final messages =
+    final allMessages =
         ref.watch(conversationMessagesProvider(widget.username)).valueOrNull ??
             <DbMessage>[];
+    final prefs = ref.watch(chatPrefsProvider(widget.username));
+    final peerStatus =
+        ref.watch(peerChatStatusProvider(widget.username)).valueOrNull;
+
+    // Disappearing messages: prune expired rows once per chat open.
+    if (!_pruneScheduled) {
+      _pruneScheduled = true;
+      if (prefs.disappearingHours > 0) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          final repo = ref.read(chatRepositoryProvider).valueOrNull;
+          if (repo == null) return;
+          final cutoff = DateTime.now()
+              .subtract(Duration(hours: prefs.disappearingHours))
+              .microsecondsSinceEpoch;
+          unawaited(repo.expireMessages(widget.username, cutoff));
+        });
+      }
+    }
+
+    final messages = _searchQuery.isEmpty
+        ? allMessages
+        : allMessages
+            .where((m) => m.content.toLowerCase().contains(_searchQuery))
+            .toList();
 
     final content = Column(
       children: [
-        _header(context, colors, online, connectivity.error, peer),
+        _header(context, colors, online, connectivity.error, peer, prefs,
+            peerStatus),
         Divider(height: 1, color: colors.borderSubtle),
+        if (prefs.hasPinnedMessage) _pinnedBanner(context, colors, prefs),
+        if (_showSearch) _searchBar(context, colors),
         Expanded(
-          child: messages.isEmpty
-              ? _emptyConversation(context, colors)
-              : ListView.builder(
-                  padding: const EdgeInsets.all(AppSpacing.lg),
-                  itemCount: messages.length,
-                  itemBuilder: (context, index) =>
-                      _bubble(context, colors, messages[index]),
+          child: Stack(
+            children: [
+              if (prefs.theme.wallpaper > 0)
+                Positioned.fill(
+                  child: _WallpaperPainterWidget(
+                    pattern: prefs.theme.wallpaper,
+                    color: prefs.theme.accent.withValues(alpha: 0.10),
+                  ),
                 ),
+              messages.isEmpty
+                  ? _emptyConversation(context, colors)
+                  : ListView.builder(
+                      controller: _scrollController,
+                      padding: const EdgeInsets.all(AppSpacing.lg),
+                      itemCount: messages.length,
+                      itemBuilder: (context, index) =>
+                          _bubble(context, colors, messages[index], prefs),
+                    ),
+            ],
+          ),
         ),
         _composer(context, colors, user?.username ?? ''),
       ],
@@ -244,7 +220,8 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     );
   }
 
-  Widget _bubble(BuildContext context, AppColors c, DbMessage message) {
+  Widget _bubble(
+      BuildContext context, AppColors c, DbMessage message, ChatPrefs prefs) {
     final mine = message.role == 'sender';
     final status = mine ? message.deliveryStatus : '';
     final color = status == 'failed'
@@ -254,11 +231,14 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
             : status == 'sending'
                 ? c.textSecondary
                 : c.statusOnline;
+    final isPinned = prefs.pinnedMessageId == message.clientMessageId;
     return Align(
+      key: _keyFor(message.clientMessageId),
       alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 520),
         child: GestureDetector(
+          onLongPress: () => _showMessageActions(message, prefs),
           onTap: status == 'failed'
               ? () async {
                   final repo = ref.read(chatRepositoryProvider).valueOrNull;
@@ -269,14 +249,74 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
             margin: const EdgeInsets.only(bottom: AppSpacing.sm),
             padding: const EdgeInsets.all(AppSpacing.md),
             decoration: BoxDecoration(
-              color: mine ? c.bgElevated : c.bgSurface,
+              color: mine
+                  ? Color.lerp(c.bgElevated, prefs.theme.accent, 0.22)
+                  : c.bgSurface,
               borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
-              border: Border.all(color: colorsForStatus(c, status)),
+              border: Border.all(
+                color: isPinned
+                    ? prefs.theme.accent
+                    : colorsForStatus(c, status),
+                width: isPinned ? 2 : 1,
+              ),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
               children: [
+                if (message.replyToSnippet != null &&
+                    message.replyToSnippet!.isNotEmpty) ...[
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: AppSpacing.sm,
+                      vertical: AppSpacing.xs,
+                    ),
+                    decoration: BoxDecoration(
+                      color: c.bgElevated,
+                      borderRadius:
+                          BorderRadius.circular(AppSpacing.xs),
+                      border: Border(
+                        left: BorderSide(
+                          color: prefs.theme.accent,
+                          width: 3,
+                        ),
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          message.replyToSender ?? '',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: prefs.theme.accent,
+                          ),
+                        ),
+                        Text(
+                          message.replyToSnippet!,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: c.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: AppSpacing.xs),
+                ],
                 MessageBody(content: message.content, color: c.textPrimary),
+                if (message.editedAt != null && !mine) ...[
+                  const SizedBox(height: 2),
+                  Text('edited',
+                      style:
+                          TextStyle(fontSize: 10, color: c.textSecondary)),
+                ],
                 if (mine) ...[
                   const SizedBox(height: 4),
                   Row(
@@ -307,6 +347,12 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                           style: TextStyle(fontSize: 10, color: color),
                         ),
                       ),
+                      if (message.editedAt != null) ...[
+                        const SizedBox(width: 4),
+                        Text('edited',
+                            style: TextStyle(
+                                fontSize: 10, color: c.textSecondary)),
+                      ],
                     ],
                   ),
                 ],
@@ -327,6 +373,8 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     bool online,
     String? error,
     User? peer,
+    ChatPrefs prefs,
+    ChatStatus? peerStatus,
   ) =>
       Padding(
         padding: const EdgeInsets.symmetric(
@@ -377,6 +425,30 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                       ),
                     ],
                   ),
+                  if (peerStatus != null && peerStatus.badgeText.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            color: peerStatus.dotColor,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            peerStatus.badgeText,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
                   const SizedBox(height: 4),
                   _pqPill(context, peer),
                   // Voice and video call buttons
@@ -384,43 +456,293 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       IconButton.filledTonal(
-                        onPressed: () =>
-                            GoRouter.of(context).push('/call/${_callRoomId(peer)}?mode=${_callMode(false)}'),
-                        icon: const Icon(Icons.call_outlined, size: 16),
-                        tooltip: 'Voice call',
-                      ),
+                          onPressed: () => GoRouter.of(context).push(_callRoute(peer, false)),
+                          icon: const Icon(Icons.call_outlined, size: 16),
+                          tooltip: 'Voice call',
+                        ),
                       IconButton.filledTonal(
-                        onPressed: () =>
-                            GoRouter.of(context).push('/call/${_callRoomId(peer)}?mode=${_callMode(true)}'),
-                        icon: const Icon(Icons.videocam_outlined, size: 16),
-                        tooltip: 'Video call',
-                      ),
+                          onPressed: () => GoRouter.of(context).push(_callRoute(peer, true)),
+                          icon: const Icon(Icons.videocam_outlined, size: 16),
+                          tooltip: 'Video call',
+                        ),
                     ],
                   ),
-                  if (peer == null || (peer.publicKey.isEmpty && !peer.pqEnabled)) ...[
-                    const SizedBox(height: 4),
-                    OutlinedButton.icon(
-                      onPressed: () async {
-                        await Clipboard.setData(
-                          ClipboardData(
-                            text: 'https://gitchat-server.080bei018.workers.dev/invite/${widget.username}',
-                          ),
-                        );
-                        if (!context.mounted) return;
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('Invite link copied')),
-                        );
-                      },
-                      icon: const Icon(Icons.copy, size: 13),
-                      label: const Text('Copy Invite'),
-                    ),
-                  ],
                 ],
               ),
+            ),
+            PopupMenuButton<String>(
+              tooltip: 'Chat options',
+              icon: const Icon(Icons.more_vert),
+              onSelected: (value) => _onOverflowAction(value, prefs),
+              itemBuilder: (context) {
+                final pinned =
+                    ref.watch(pinnedChatsProvider).contains(
+                        widget.username.trim().toLowerCase());
+                return <PopupMenuEntry<String>>[
+                  const PopupMenuItem(
+                      value: 'contact', child: Text('View contact')),
+                  const PopupMenuItem(value: 'search', child: Text('Search')),
+                  const PopupMenuItem(
+                      value: 'media', child: Text('Media, links & docs')),
+                  PopupMenuItem(
+                    value: 'pin',
+                    child: Text(pinned ? 'Unpin chat 📍' : 'Pin chat 📍'),
+                  ),
+                  PopupMenuItem(
+                    value: 'mute',
+                    child: Text(prefs.muted
+                        ? 'Unmute notifications'
+                        : 'Mute notifications'),
+                  ),
+                  const PopupMenuItem(
+                      value: 'disappearing',
+                      child: Text('Disappearing messages')),
+                  const PopupMenuItem(
+                      value: 'theme', child: Text('Chat theme')),
+                ];
+              },
             ),
           ],
         ),
       );
+
+  Future<void> _onOverflowAction(String value, ChatPrefs prefs) async {
+    switch (value) {
+      case 'contact':
+        showUserProfile(context, ref, widget.username);
+      case 'search':
+        setState(() {
+          _showSearch = true;
+          _searchQuery = _searchController.text.trim().toLowerCase();
+        });
+      case 'media':
+        final messages = ref
+                .read(conversationMessagesProvider(widget.username))
+                .valueOrNull ??
+            const <DbMessage>[];
+        await showChatMediaSheet(context, messages);
+      case 'pin':
+        await ref.read(pinnedChatsProvider.notifier).toggle(widget.username);
+      case 'mute':
+        await ref
+            .read(chatPrefsProvider(widget.username).notifier)
+            .setMuted(!prefs.muted);
+      case 'disappearing':
+        await _showDisappearingSheet(prefs);
+      case 'theme':
+        await _showThemeSheet(prefs);
+    }
+  }
+
+  Future<void> _showDisappearingSheet(ChatPrefs prefs) async {
+    const options = <(int, String)>[
+      (0, 'Off'),
+      (24, '24 hours'),
+      (24 * 7, '7 days'),
+      (24 * 90, '90 days'),
+    ];
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              title: Text('Disappearing messages',
+                  style: Theme.of(sheetContext).textTheme.titleMedium),
+            ),
+            for (final (hours, label) in options)
+              ListTile(
+                title: Text(label),
+                trailing: prefs.disappearingHours == hours
+                    ? const Icon(Icons.check)
+                    : null,
+                onTap: () async {
+                  Navigator.of(sheetContext).pop();
+                  await ref
+                      .read(chatPrefsProvider(widget.username).notifier)
+                      .setDisappearingHours(hours);
+                  if (!mounted) return;
+                  if (hours > 0) {
+                    final repo =
+                        ref.read(chatRepositoryProvider).valueOrNull;
+                    final cutoff = DateTime.now()
+                        .subtract(Duration(hours: hours))
+                        .microsecondsSinceEpoch;
+                    await repo?.expireMessages(widget.username, cutoff);
+                  }
+                },
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showThemeSheet(ChatPrefs prefs) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(AppSpacing.lg),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Chat theme',
+                  style: Theme.of(sheetContext).textTheme.titleMedium),
+              const SizedBox(height: AppSpacing.md),
+              Wrap(
+                spacing: AppSpacing.md,
+                runSpacing: AppSpacing.md,
+                children: [
+                  for (final theme in kChatThemes)
+                    InkWell(
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: () async {
+                        Navigator.of(sheetContext).pop();
+                        await ref
+                            .read(
+                                chatPrefsProvider(widget.username).notifier)
+                            .setTheme(theme.id);
+                      },
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          CircleAvatar(
+                            radius: 22,
+                            backgroundColor: theme.accent,
+                            child: prefs.themeId == theme.id
+                                ? const Icon(Icons.check, color: Colors.white)
+                                : null,
+                          ),
+                          const SizedBox(height: 4),
+                          Text(theme.label,
+                              style: Theme.of(sheetContext)
+                                  .textTheme
+                                  .bodySmall),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _pinnedBanner(
+      BuildContext context, AppColors c, ChatPrefs prefs) {
+    return Material(
+      color: c.bgElevated,
+      child: ListTile(
+        dense: true,
+        leading: Icon(Icons.push_pin_outlined, color: prefs.theme.accent),
+        title: Text(
+          prefs.pinnedMessageText,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        subtitle: const Text('Pinned message'),
+        trailing: IconButton(
+          tooltip: 'Unpin message',
+          icon: const Icon(Icons.close, size: 18),
+          onPressed: () => unawaited(
+              ref.read(chatPrefsProvider(widget.username).notifier).unpinMessage()),
+        ),
+        onTap: () => _scrollToMessage(prefs.pinnedMessageId ?? ''),
+      ),
+    );
+  }
+
+  Widget _searchBar(BuildContext context, AppColors c) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(
+          horizontal: AppSpacing.md, vertical: AppSpacing.sm),
+      child: TextField(
+        controller: _searchController,
+        autofocus: true,
+        decoration: InputDecoration(
+          hintText: 'Search in this chat',
+          prefixIcon: const Icon(Icons.search, size: 18),
+          suffixIcon: IconButton(
+            tooltip: 'Close search',
+            icon: const Icon(Icons.close, size: 18),
+            onPressed: () => setState(() {
+              _showSearch = false;
+              _searchController.clear();
+              _searchQuery = '';
+            }),
+          ),
+          isDense: true,
+        ),
+        onChanged: (value) =>
+            setState(() => _searchQuery = value.trim().toLowerCase()),
+      ),
+    );
+  }
+
+  void _scrollToMessage(String clientMessageId) {
+    final ctx = _messageKeys[clientMessageId]?.currentContext;
+    if (ctx == null) return;
+    Scrollable.ensureVisible(
+      ctx,
+      duration: const Duration(milliseconds: 350),
+    );
+  }
+
+  void _showMessageActions(DbMessage message, ChatPrefs prefs) {
+    final isPinned = prefs.pinnedMessageId == message.clientMessageId;
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.reply),
+              title: const Text('Reply'),
+              onTap: () {
+                Navigator.of(sheetContext).pop();
+                setState(() => _replyTo = message);
+              },
+            ),
+            if (message.role == 'sender')
+              ListTile(
+                leading: const Icon(Icons.edit_outlined),
+                title: const Text('Edit message'),
+                onTap: () {
+                  Navigator.of(sheetContext).pop();
+                  unawaited(_showEditDialog(message));
+                },
+              ),
+            ListTile(
+              leading: const Icon(Icons.push_pin_outlined),
+              title: Text(isPinned ? 'Unpin message 📍' : 'Pin message 📍'),
+              onTap: () async {
+                Navigator.of(sheetContext).pop();
+                final notifier =
+                    ref.read(chatPrefsProvider(widget.username).notifier);
+                if (isPinned) {
+                  await notifier.unpinMessage();
+                } else {
+                  final snippet = message.content.length > 120
+                      ? message.content.substring(0, 120)
+                      : message.content;
+                  await notifier.pinMessage(message.clientMessageId, snippet);
+                }
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   Widget _pqPill(BuildContext context, User? peer) {
     final pq = peer?.pqEnabled ?? false;
@@ -468,6 +790,13 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
   }
 
   String _callMode(bool isVideo) => isVideo ? 'video' : 'voice';
+
+  String _callRoute(User? peer, bool isVideo) {
+    final peerParam = Uri.encodeQueryComponent(widget.username);
+    final avatar = Uri.encodeQueryComponent(peer?.avatarUrl ?? '');
+    return '/call/${_callRoomId(peer)}?mode=${_callMode(isVideo)}'
+        '&peer=$peerParam&avatar=$avatar';
+  }
 
   void _showSecuritySheet(BuildContext context, User? peer) {
     final pq = peer?.pqEnabled ?? false;
@@ -543,6 +872,54 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (_replyTo != null)
+              Container(
+                margin: const EdgeInsets.only(bottom: AppSpacing.sm),
+                padding: const EdgeInsets.all(AppSpacing.sm),
+                decoration: BoxDecoration(
+                  color: c.bgElevated,
+                  borderRadius: BorderRadius.circular(AppSpacing.inputRadius),
+                  border: Border(
+                    left: BorderSide(color: c.accentBlue, width: 3),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.reply, size: 16, color: c.accentBlue),
+                    const SizedBox(width: AppSpacing.sm),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            'Replying to ${_replyTo!.role == 'sender' ? (ref.read(authNotifierProvider).user?.username ?? 'You') : widget.username}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: c.textPrimary,
+                            ),
+                          ),
+                          Text(
+                            _snippetOf(_replyTo!.content),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontSize: 11, color: c.textSecondary),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Cancel reply',
+                      icon: const Icon(Icons.close, size: 16),
+                      onPressed: () => setState(() => _replyTo = null),
+                    ),
+                  ],
+                ),
+              ),
             if (_pendingMedia != null)
               Container(
                 margin: const EdgeInsets.only(bottom: AppSpacing.sm),
@@ -586,7 +963,6 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                   ],
                 ),
               ),
-            _githubBotCommandChips(c),
             Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
@@ -599,7 +975,6 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                 Expanded(
                   child: SuggestionField(
                     controller: _controller,
-                    allowCommands: true,
                     maxLines: 4,
                     textInputAction: TextInputAction.send,
                     onSubmitted: (_) => _send(),
@@ -621,63 +996,53 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
         ),
       );
 
-  Widget _githubBotCommandChips(AppColors c) {
-    final isGitHubBot = _isGitHubBot();
-    if (!isGitHubBot) return const SizedBox.shrink();
+}
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        const SizedBox(height: AppSpacing.xs),
-        Wrap(
-          spacing: AppSpacing.sm,
-          runSpacing: AppSpacing.xs,
-          children: [
-            _BotChip(
-              label: '/repos',
-              onTap: () => _controller.text = '/repos ',
-            ),
-            _BotChip(
-              label: '/workflows',
-              onTap: () => _controller.text = '/workflows ',
-            ),
-            _BotChip(
-              label: '/prs',
-              onTap: () => _controller.text = '/prs ',
-            ),
-            _BotChip(
-              label: '/issues',
-              onTap: () => _controller.text = '/issues ',
-            ),
-            _BotChip(
-              label: '/help',
-              onTap: () => _controller.text = '/help ',
-            ),
-          ],
-        ),
-      ],
-    );
+/// Subtle wallpaper pattern (dots = 1, grid = 2) tinted with the theme accent.
+class _WallpaperPainterWidget extends StatelessWidget {
+  const _WallpaperPainterWidget({required this.pattern, required this.color});
+
+  final int pattern;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return CustomPaint(painter: _WallpaperPainter(pattern, color));
   }
 }
 
-class _BotChip extends StatelessWidget {
-  const _BotChip({required this.label, required this.onTap});
-  final String label;
-  final VoidCallback onTap;
+class _WallpaperPainter extends CustomPainter {
+  const _WallpaperPainter(this.pattern, this.color);
+
+  final int pattern;
+  final Color color;
 
   @override
-  Widget build(BuildContext context) => FilterChip(
-    label: Text(
-      label,
-      style: const TextStyle(fontSize: 11, color: Colors.white),
-    ),
-    selected: true,
-    onSelected: (_) => onTap(),
-    backgroundColor: Colors.green,
-    checkmarkColor: Colors.white,
-    labelPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-  );
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()..color = color;
+    const step = 28.0;
+    if (pattern == 1) {
+      for (var y = step / 2; y < size.height; y += step) {
+        for (var x = step / 2; x < size.width; x += step) {
+          canvas.drawCircle(Offset(x, y), 1.6, paint);
+        }
+      }
+    } else if (pattern == 2) {
+      final line = Paint()
+        ..color = color
+        ..strokeWidth = 1;
+      for (var y = 0.0; y <= size.height; y += step) {
+        canvas.drawLine(Offset(0, y), Offset(size.width, y), line);
+      }
+      for (var x = 0.0; x <= size.width; x += step) {
+        canvas.drawLine(Offset(x, 0), Offset(x, size.height), line);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _WallpaperPainter old) =>
+      old.pattern != pattern || old.color != color;
 }
 
 class _FingerprintRow extends StatelessWidget {

@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/theme/app_spacing.dart';
+import '../../../core/widgets/guarded_nav_button.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/github_avatar.dart';
 import '../../code/widgets/github_readme_card.dart';
@@ -18,7 +19,8 @@ import 'github_contribution_card.dart';
 void showUserProfile(BuildContext context, WidgetRef ref, String username) {
   if (username.isEmpty) return;
   final router = GoRouter.of(context);
-  showModalBottomSheet<void>(
+  Future<void>? sheetFuture;
+  sheetFuture = showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
     backgroundColor: AppColors.dark.bgCanvas,
@@ -35,13 +37,18 @@ void showUserProfile(BuildContext context, WidgetRef ref, String username) {
       builder: (context, scrollController) => UserProfileSheet(
         username: username,
         scrollController: scrollController,
+        // Navigate only after the sheet route has fully popped. Calling
+        // router.go/push in the same frame as Navigator.pop() races
+        // go_router's page registry (the popped sheet page is not a
+        // go_router Page), causing "Null check operator used on a null
+        // value" in _handlePopPage and duplicate-Page-key assertions.
         onNavigate: (path) {
           Navigator.of(context).pop();
-          router.go(path);
+          unawaited(sheetFuture?.then((_) => router.go(path)) ?? Future.value());
         },
         onPush: (path) {
           Navigator.of(context).pop();
-          router.push(path);
+          unawaited(sheetFuture?.then((_) => router.push(path)) ?? Future.value());
         },
       ),
     ),
@@ -277,37 +284,29 @@ class UserProfileSheet extends ConsumerWidget {
           Wrap(
             spacing: AppSpacing.sm,
             children: [
-              FilledButton.icon(
-                onPressed: () => onNavigate('/messages/dm/${Uri.encodeComponent(username)}'),
-                icon: const Icon(Icons.chat_bubble_outline, size: 16),
-                label: Text('Message @$username'),
+              GuardedNavButton(
+                label: 'Message @$username',
+                path: '/messages/dm/${Uri.encodeComponent(username)}',
+                onNavigate: onNavigate,
               ),
               if (canCall) ...[
                 OutlinedButton.icon(
                   onPressed: () => onPush(
-                    '/call/${Uri.encodeComponent(username)}?mode=voice',
+                    '/call/${Uri.encodeComponent(username)}?mode=voice&peer=${Uri.encodeQueryComponent(username)}',
                   ),
                   icon: const Icon(Icons.call_outlined, size: 16),
                   label: const Text('Voice Call'),
                 ),
                 OutlinedButton.icon(
                   onPressed: () => onPush(
-                    '/call/${Uri.encodeComponent(username)}?mode=video',
+                    '/call/${Uri.encodeComponent(username)}?mode=video&peer=${Uri.encodeQueryComponent(username)}',
                   ),
                   icon: const Icon(Icons.videocam_outlined, size: 16),
                   label: const Text('Video Call'),
                 ),
               ],
-              OutlinedButton.icon(
-                onPressed: () => unawaited(
-                  launchUrl(
-                    Uri.parse('https://github.com/$username'),
-                    mode: LaunchMode.externalApplication,
-                  ),
-                ),
-                icon: const Icon(Icons.open_in_new, size: 16),
-                label: const Text('Open on GitHub'),
-              ),
+              // In-app navigation only: no external "Open on GitHub" button
+              // (github.com links route inside GitChat via deep links).
             ],
           ),
         ],
@@ -340,7 +339,7 @@ void showUserList(
   );
 }
 
-class _UserListSheet extends StatelessWidget {
+class _UserListSheet extends ConsumerWidget {
   const _UserListSheet({
     required this.username,
     required this.isFollowers,
@@ -351,12 +350,17 @@ class _UserListSheet extends StatelessWidget {
   final bool isFollowers;
   final ValueChanged<String> onTap;
 
-  Future<List<String>> _load() async {
+  Future<List<String>> _load(WidgetRef ref) async {
     try {
+      final token = ref.read(githubAccessTokenProvider);
       final response = await Dio().get<dynamic>(
         'https://api.github.com/users/${Uri.encodeComponent(username)}/'
         '${isFollowers ? 'followers' : 'following'}?per_page=100',
-        options: Options(headers: {'User-Agent': 'GitChat'}),
+        options: Options(headers: {
+          'User-Agent': 'GitChat',
+          if (token != null && token.isNotEmpty)
+            'Authorization': 'Bearer $token',
+        }),
       );
       final data = response.data;
       if (data is! List) return const <String>[];
@@ -371,8 +375,8 @@ class _UserListSheet extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) => FutureBuilder<List<String>>(
-        future: _load(),
+  Widget build(BuildContext context, WidgetRef ref) => FutureBuilder<List<String>>(
+        future: _load(ref),
         builder: (context, snapshot) {
           final users = snapshot.data ?? const <String>[];
           return Column(

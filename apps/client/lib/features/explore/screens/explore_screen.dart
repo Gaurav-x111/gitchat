@@ -4,13 +4,66 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/api/dio_client.dart';
 import '../../../core/theme/app_spacing.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/widgets/github_avatar.dart';
+import '../../code/screens/repo_browser_screen.dart';
 import '../state/explore_extras_providers.dart';
+import '../state/github_activity_providers.dart';
 import '../../di/providers.dart';
 import '../widgets/post_card.dart';
+import '../widgets/star_button.dart';
 
-enum _ExploreSection { activity, feed, mentions }
+enum _ExploreSection { activity, feed, mentions, saved }
+
+/// Prominent social composer bar opening the full Create Post screen.
+class _ComposerBar extends StatelessWidget {
+  const _ComposerBar({required this.colors, required this.onTap});
+
+  final AppColors colors;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+        button: true,
+        label: 'Share code, images, GIFs, or updates',
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
+          child: Container(
+            padding: const EdgeInsets.all(AppSpacing.md),
+            decoration: BoxDecoration(
+              color: colors.bgElevated,
+              borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
+              border: Border.all(color: colors.borderSubtle),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.edit_outlined, color: colors.accentBlue, size: 18),
+                const SizedBox(width: AppSpacing.sm),
+                Expanded(
+                  child: Text(
+                    'Share code, images, GIFs, or updates...',
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: colors.textSecondary),
+                  ),
+                ),
+                Icon(Icons.image_outlined,
+                    color: colors.textSecondary, size: 18),
+                const SizedBox(width: AppSpacing.sm),
+                Icon(Icons.gif_box_outlined,
+                    color: colors.textSecondary, size: 18),
+                const SizedBox(width: AppSpacing.sm),
+                Icon(Icons.link, color: colors.textSecondary, size: 18),
+              ],
+            ),
+          ),
+        ),
+      );
+}
 
 class _DiscoverCard extends StatelessWidget {
   const _DiscoverCard();
@@ -20,89 +73,36 @@ class _DiscoverCard extends StatelessWidget {
     final colors = Theme.of(context).brightness == Brightness.dark
         ? AppColors.dark
         : AppColors.light;
-    return Container(
-      decoration: BoxDecoration(
-        color: colors.bgElevated,
-        borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
-        border: Border.all(color: colors.borderSubtle),
-      ),
-      padding: const EdgeInsets.all(AppSpacing.lg),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              const Icon(Icons.trending_up, size: 20, color: Colors.amber),
-              const SizedBox(width: AppSpacing.sm),
-              const Text(
+    return InkWell(
+      borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
+      onTap: () => context.push('/explore/repos'),
+      child: Container(
+        decoration: BoxDecoration(
+          color: colors.bgElevated,
+          borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
+          border: Border.all(color: colors.borderSubtle),
+        ),
+        padding: const EdgeInsets.all(AppSpacing.lg),
+        child: Row(
+          children: [
+            const Icon(Icons.trending_up, size: 20, color: Colors.amber),
+            const SizedBox(width: AppSpacing.sm),
+            Expanded(
+              child: Text(
                 'Trending Repositories',
                 style: TextStyle(
                   fontSize: 16,
                   fontWeight: FontWeight.w600,
-                  color: Colors.white,
+                  color: colors.textPrimary,
                 ),
               ),
-              const Spacer(),
-              _ActionButton(
-                icon: Icons.star_border,
-                label: 'Star',
-                color: colors.textSecondary,
-                onTap: () {},
-              ),
-              const SizedBox(width: AppSpacing.sm),
-              _ActionButton(
-                icon: Icons.share_outlined,
-                label: 'Share',
-                color: colors.textSecondary,
-                onTap: () {},
-              ),
-            ],
-          ),
-          const SizedBox(height: AppSpacing.md),
-          _ActionButton(
-            icon: Icons.folder_open,
-            label: 'View',
-            color: colors.accentBlue,
-            onTap: () => context.push('/explore/repos'),
-          ),
-        ],
+            ),
+            Icon(Icons.chevron_right, color: colors.textSecondary),
+          ],
+        ),
       ),
     );
   }
-}
-
-class _ActionButton extends StatelessWidget {
-  const _ActionButton({
-    required this.icon,
-    required this.label,
-    required this.color,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final String label;
-  final Color color;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) => InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(AppSpacing.sm),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(
-              horizontal: AppSpacing.sm, vertical: AppSpacing.xs),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, size: 16, color: color),
-              const SizedBox(width: AppSpacing.xs),
-              Text(label,
-                  style: TextStyle(
-                      fontSize: 11, color: color, fontWeight: FontWeight.w500)),
-            ],
-          ),
-        ),
-      );
 }
 
 class ExploreScreen extends ConsumerStatefulWidget {
@@ -151,24 +151,39 @@ class _ExploreScreenState extends ConsumerState<ExploreScreen> {
             children: [
               const _DiscoverCard(),
               const SizedBox(height: AppSpacing.sm),
+              _ComposerBar(
+                colors: colors,
+                onTap: () => context.push('/explore/create'),
+              ),
+              const SizedBox(height: AppSpacing.sm),
               SegmentedButton<_ExploreSection>(
                 segments: const [
                   ButtonSegment(
                     value: _ExploreSection.activity,
                     icon: Icon(Icons.remove, size: 18),
-                    label: Text('Activity'),
+                    label: Text('Activity', maxLines: 1, softWrap: false, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5)),
                   ),
                   ButtonSegment(
                     value: _ExploreSection.feed,
                     icon: Icon(Icons.public_outlined, size: 18),
-                    label: Text('Feed'),
+                    label: Text('Feed', maxLines: 1, softWrap: false, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5)),
                   ),
                   ButtonSegment(
                     value: _ExploreSection.mentions,
                     icon: Icon(Icons.alternate_email, size: 18),
-                    label: Text('Mentions'),
+                    label: Text('Mentions', maxLines: 1, softWrap: false, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5)),
+                  ),
+                  ButtonSegment(
+                    value: _ExploreSection.saved,
+                    icon: Icon(Icons.bookmark_border, size: 18),
+                    label: Text('Saved', maxLines: 1, softWrap: false, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5)),
                   ),
                 ],
+                style: const ButtonStyle(
+                  padding: WidgetStatePropertyAll(
+                      EdgeInsets.symmetric(horizontal: 6)),
+                  visualDensity: VisualDensity.compact,
+                ),
                 selected: {_section},
                 onSelectionChanged: (selection) {
                   setState(() => _section = selection.first);
@@ -201,14 +216,19 @@ class _ExploreScreenState extends ConsumerState<ExploreScreen> {
           ButtonSegment(
             value: false,
             icon: Icon(Icons.list_outlined, size: 18),
-            label: Text('Timeline'),
+            label: Text('Timeline', maxLines: 1, softWrap: false, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5)),
           ),
           ButtonSegment(
             value: true,
             icon: Icon(Icons.grid_on, size: 18),
-            label: Text('Masonry'),
+            label: Text('Masonry', maxLines: 1, softWrap: false, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5)),
           ),
         ],
+        style: const ButtonStyle(
+          padding: WidgetStatePropertyAll(
+              EdgeInsets.symmetric(horizontal: 6)),
+          visualDensity: VisualDensity.compact,
+        ),
         selected: {_isMasonry},
         onSelectionChanged: (selection) {
           setState(() => _isMasonry = selection.first);
@@ -225,6 +245,8 @@ class _ExploreScreenState extends ConsumerState<ExploreScreen> {
             : _Feed(feed: ref.watch(exploreFeedNotifierProvider), colors: c, ref: ref);
       case _ExploreSection.mentions:
         return _MentionsList(colors: c, ref: ref);
+      case _ExploreSection.saved:
+        return _SavedFeed(colors: c, ref: ref);
     }
   }
 }
@@ -262,7 +284,7 @@ class _Feed extends StatelessWidget {
         title: 'Nothing here yet',
         detail: 'Be the first developer to share something.',
         actionLabel: 'Create a post',
-        onAction: () => context.go('/explore/create'),
+        onAction: () => context.push('/explore/create'),
         colors: colors,
       );
     }
@@ -285,13 +307,36 @@ class _Feed extends StatelessWidget {
             );
           }
           final post = feed.posts[index];
+          final isAuthored = post.isAuthoredBy(
+            userId: ref.read(authNotifierProvider).user?.githubId.toString(),
+            login: ref.read(authNotifierProvider).user?.username ?? '',
+          );
           return PostCard(
+            onEdit: isAuthored ? () => promptEditPost(context, ref, post) : null,
+            onSave: () => toggleSavePost(context, ref, post.id),
             post: post,
             onTap: () => context.push('/explore/post/${post.id}?author=${post.authorUsername}'),
             onLike: () =>
                 ref.read(exploreFeedNotifierProvider.notifier).toggleLike(post.id),
             onComment: () => context
                 .push('/explore/post/${post.id}?author=${post.authorUsername}'),
+            onDelete: isAuthored
+                ? () async {
+                    try {
+                      await ref
+                          .read(exploreFeedNotifierProvider.notifier)
+                          .deletePost(post.id);
+                    } on Object catch (e) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                              content: Text(
+                                  'Could not delete post: ${describeApiError(e)}')),
+                        );
+                      }
+                    }
+                  }
+                : null,
           );
         },
       ),
@@ -344,7 +389,7 @@ class _MentionsList extends StatelessWidget {
             child: Material(
               color: Colors.transparent,
               child: InkWell(
-                onTap: () => context.go('/explore/post/${mention.postId}'),
+                onTap: () => context.push('/explore/post/${mention.postId}'),
                 borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
                 hoverColor: colors.bgElevated,
                 child: Container(
@@ -465,14 +510,297 @@ class _Message extends StatelessWidget {
       );
 }
 
+/// Nested dark repository card used by Activity events + Recommended.
+class _RepoMiniCard extends StatelessWidget {
+  const _RepoMiniCard({required this.repo, required this.colors});
+
+  final GithubRepo repo;
+  final AppColors colors;
+
+  @override
+  Widget build(BuildContext context) {
+    final owner = repo.owner;
+    return Container(
+      decoration: BoxDecoration(
+        color: colors.bgSurface,
+        borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
+        border: Border.all(color: colors.borderSubtle),
+      ),
+      padding: const EdgeInsets.all(AppSpacing.md),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          InkWell(
+            onTap: () => openRepoBrowser(context, repo),
+            child: Row(
+              children: [
+                GithubAvatar(
+                  username: owner,
+                  url: repo.ownerAvatarUrl,
+                  radius: 14,
+                  backgroundColor: colors.bgElevated,
+                ),
+                const SizedBox(width: AppSpacing.sm),
+                Expanded(
+                  child: Text(
+                    repo.fullName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: colors.accentBlue,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 14,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (repo.description.isNotEmpty) ...[
+            const SizedBox(height: AppSpacing.sm),
+            Text(
+              repo.description,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: colors.textSecondary, fontSize: 13),
+            ),
+          ],
+          const SizedBox(height: AppSpacing.sm),
+          Row(
+            children: [
+              const Icon(Icons.star, size: 13, color: Colors.amber),
+              const SizedBox(width: 4),
+              Text('${repo.stars}',
+                  style: TextStyle(color: colors.textSecondary, fontSize: 12)),
+              if (repo.language != null) ...[
+                const SizedBox(width: AppSpacing.md),
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: colors.accentPurple,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Text(repo.language!,
+                    style:
+                        TextStyle(color: colors.textSecondary, fontSize: 12)),
+              ],
+              const Spacer(),
+              StarButton(fullName: repo.fullName, compact: true),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _ActivityFeed extends StatelessWidget {
   const _ActivityFeed({required this.colors, required this.ref});
 
   final AppColors colors;
   final WidgetRef ref;
 
+  Widget _sectionHeader(String title) => Padding(
+        padding: const EdgeInsets.only(bottom: AppSpacing.sm),
+        child: Text(
+          title,
+          style: TextStyle(
+            color: colors.textPrimary,
+            fontSize: 16,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      );
+
+  Widget _discoverCard(
+    BuildContext context, {
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required VoidCallback onTap,
+  }) =>
+      InkWell(
+        borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
+        onTap: onTap,
+        child: Container(
+          decoration: BoxDecoration(
+            color: colors.bgElevated,
+            borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
+            border: Border.all(color: colors.borderSubtle),
+          ),
+          padding: const EdgeInsets.all(AppSpacing.md),
+          child: Row(
+            children: [
+              Icon(icon, color: colors.accentBlue, size: 22),
+              const SizedBox(width: AppSpacing.md),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(title,
+                        style: TextStyle(
+                          color: colors.textPrimary,
+                          fontWeight: FontWeight.w600,
+                          fontSize: 14,
+                        )),
+                    Text(subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            color: colors.textSecondary, fontSize: 12)),
+                  ],
+                ),
+              ),
+              Icon(Icons.chevron_right, color: colors.textSecondary),
+            ],
+          ),
+        ),
+      );
+
   @override
-  Widget build(BuildContext context) => const Center(child: CircularProgressIndicator());
+  Widget build(BuildContext context) {
+    final activity = ref.watch(githubActivityProvider);
+    return activity.when(
+      loading: () => const Center(child: CircularProgressIndicator()),
+      error: (error, _) => _Message(
+        icon: Icons.cloud_off_outlined,
+        title: 'Could not load activity',
+        detail: describeApiError(error),
+        actionLabel: 'Retry',
+        onAction: () => ref.invalidate(githubActivityProvider),
+        colors: colors,
+      ),
+      data: (data) => RefreshIndicator(
+        onRefresh: () async => ref.invalidate(githubActivityProvider),
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          children: [
+            _sectionHeader('Discover'),
+            _discoverCard(
+              context,
+              icon: Icons.trending_up,
+              title: 'Trending Repositories',
+              subtitle: 'Popular repositories right now',
+              onTap: () => context.push('/explore/repos'),
+            ),
+            const SizedBox(height: AppSpacing.sm),
+            _discoverCard(
+              context,
+              icon: Icons.list_alt,
+              title: 'Awesome Lists',
+              subtitle: 'Curated awesome-list repositories',
+              onTap: () => context.push('/explore/repos?q=awesome'),
+            ),
+            const SizedBox(height: AppSpacing.lg),
+            _sectionHeader('Activity'),
+            if (data.events.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: AppSpacing.lg),
+                child: Text(
+                  'No activity from people you follow yet.',
+                  style: TextStyle(color: colors.textSecondary),
+                ),
+              ),
+            for (final event in data.events) ...[
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  GithubAvatar(
+                    username: event.actorLogin,
+                    url: event.actorAvatarUrl,
+                    radius: 16,
+                    backgroundColor: colors.bgElevated,
+                  ),
+                  const SizedBox(width: AppSpacing.sm),
+                  Expanded(
+                    child: Text(
+                      event.timeLabel.isEmpty
+                          ? event.text
+                          : '${event.text} · ${event.timeLabel}',
+                      style: TextStyle(color: colors.textPrimary, fontSize: 13),
+                    ),
+                  ),
+                ],
+              ),
+              if (event.repo != null) ...[
+                const SizedBox(height: AppSpacing.sm),
+                _RepoMiniCard(repo: event.repo!, colors: colors),
+              ],
+              const SizedBox(height: AppSpacing.md),
+            ],
+            if (data.recommended.isNotEmpty) ...[
+              _sectionHeader('Recommended for you'),
+              for (final repo in data.recommended) ...[
+                _RepoMiniCard(repo: repo, colors: colors),
+                const SizedBox(height: AppSpacing.sm),
+              ],
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SavedFeed extends StatelessWidget {
+  const _SavedFeed({required this.colors, required this.ref});
+
+  final AppColors colors;
+  final WidgetRef ref;
+
+  @override
+  Widget build(BuildContext context) {
+    final saved = ref.watch(savedPostsProvider);
+    return saved.when(
+      loading: () => const Center(child: CircularProgressIndicator()),
+      error: (error, _) => _Message(
+        icon: Icons.cloud_off_outlined,
+        title: 'Could not load saved posts',
+        detail: describeApiError(error),
+        actionLabel: 'Retry',
+        onAction: () => ref.invalidate(savedPostsProvider),
+        colors: colors,
+      ),
+      data: (posts) {
+        if (posts.isEmpty) {
+          return _Message(
+            icon: Icons.bookmark_border,
+            title: 'No saved posts yet — tap 🔖 on any post to bookmark it',
+            detail: 'Saved posts show up here for quick access.',
+            actionLabel: 'Refresh',
+            onAction: () => ref.invalidate(savedPostsProvider),
+            colors: colors,
+          );
+        }
+        return RefreshIndicator(
+          onRefresh: () async => ref.invalidate(savedPostsProvider),
+          child: ListView.builder(
+            physics: const AlwaysScrollableScrollPhysics(),
+            itemCount: posts.length,
+            itemBuilder: (context, index) {
+              final post = posts[index];
+              return PostCard(
+                post: post,
+                onTap: () => context.push(
+                    '/explore/post/${post.id}?author=${post.authorUsername}'),
+                onLike: () => ref
+                    .read(exploreFeedNotifierProvider.notifier)
+                    .toggleLike(post.id),
+                onComment: () => context.push(
+                    '/explore/post/${post.id}?author=${post.authorUsername}'),
+                onSave: () => toggleSavePost(context, ref, post.id),
+              );
+            },
+          ),
+        );
+      },
+    );
+  }
 }
 
 class _MasonryFeed extends StatelessWidget {
@@ -504,30 +832,69 @@ class _MasonryFeed extends StatelessWidget {
         title: 'Nothing here yet',
         detail: 'Be the first developer to share something.',
         actionLabel: 'Create a post',
-        onAction: () => context.go('/explore/create'),
+        onAction: () => context.push('/explore/create'),
         colors: colors,
       );
     }
 
-    return GridView.builder(
-      physics: const AlwaysScrollableScrollPhysics(),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 2,
-        crossAxisSpacing: AppSpacing.md,
-        mainAxisSpacing: AppSpacing.md,
-      ),
-      itemCount: feed.posts.length,
-      itemBuilder: (context, index) {
-        final post = feed.posts[index];
-        return PostCard(
+    // NOTE: was GridView with default childAspectRatio (1.0) -> square
+    // ~174x162 cells, but a PostCard's natural height is >370px, causing
+    // "A RenderFlex overflowed by 213 pixels" at post_card.dart Column.
+    // PostCards need unbounded height, so lay out two natural-height
+    // columns inside one scroll view instead of sizing cells.
+    Widget cardFor(ExplorePost post) => PostCard(
           post: post,
           onTap: () => context.push('/explore/post/${post.id}?author=${post.authorUsername}'),
           onLike: () =>
               ref.read(exploreFeedNotifierProvider.notifier).toggleLike(post.id),
           onComment: () => context
               .push('/explore/post/${post.id}?author=${post.authorUsername}'),
+          onSave: () => toggleSavePost(context, ref, post.id),
+          onEdit: post.isAuthoredBy(
+                  userId:
+                      ref.read(authNotifierProvider).user?.githubId.toString(),
+                  login: ref.read(authNotifierProvider).user?.username ?? '')
+              ? () => promptEditPost(context, ref, post)
+              : null,
+          onDelete: post.isAuthoredBy(
+                  userId:
+                      ref.read(authNotifierProvider).user?.githubId.toString(),
+                  login: ref.read(authNotifierProvider).user?.username ?? '')
+              ? () async {
+                  try {
+                    await ref
+                        .read(exploreFeedNotifierProvider.notifier)
+                        .deletePost(post.id);
+                  } on Object catch (e) {
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                            content: Text(
+                                'Could not delete post: ${describeApiError(e)}')),
+                      );
+                    }
+                  }
+                }
+              : null,
         );
-      },
+
+    final left = <Widget>[
+      for (var i = 0; i < feed.posts.length; i += 2) cardFor(feed.posts[i]),
+    ];
+    final right = <Widget>[
+      for (var i = 1; i < feed.posts.length; i += 2) cardFor(feed.posts[i]),
+    ];
+
+    return SingleChildScrollView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(child: Column(children: left)),
+          const SizedBox(width: AppSpacing.md),
+          Expanded(child: Column(children: right)),
+        ],
+      ),
     );
   }
 }

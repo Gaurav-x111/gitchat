@@ -23,15 +23,6 @@ class _Suggestion {
   final String insert;
 }
 
-const List<_Suggestion> _commands = <_Suggestion>[
-  _Suggestion(label: '/help', subtitle: 'List available bot commands', insert: '/help '),
-  _Suggestion(label: '/repos', subtitle: 'Your repositories', insert: '/repos '),
-  _Suggestion(label: '/workflows', subtitle: 'GitHub Actions workflows', insert: '/workflows '),
-  _Suggestion(label: '/prs', subtitle: 'Open pull requests', insert: '/prs '),
-  _Suggestion(label: '/issues', subtitle: 'Open issues', insert: '/issues '),
-  _Suggestion(label: '/comment', subtitle: 'Comment on an issue', insert: '/comment '),
-];
-
 /// Text field with inline @mention and /command suggestions. Following
 /// developers are filtered instantly; live GitHub users arrive after a short
 /// debounce so typing never blocks the UI.
@@ -119,9 +110,9 @@ class _SuggestionFieldState extends ConsumerState<SuggestionField> {
   List<_Suggestion> _suggestions(_Token token) {
     final query = token.query.toLowerCase();
     if (token.trigger == '/') {
-      return _commands
-          .where((item) => item.label.toLowerCase().contains(query))
-          .toList();
+      // Slash commands belong to bot threads now (Phase 3 Bots UI), not
+      // human chats: no '/' suggestions here.
+      return const <_Suggestion>[];
     }
 
     final following = ref.watch(githubFollowingProvider).valueOrNull ??

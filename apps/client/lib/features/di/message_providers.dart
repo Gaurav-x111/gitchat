@@ -29,8 +29,17 @@ final chatRepositoryProvider = FutureProvider<ChatRepository>((ref) async {
     currentUser: auth.user!,
   );
   ref.onDispose(() => unawaited(repository.dispose()));
-  await repository.syncInbox();
-  await repository.flushOutgoing();
+  // Don't gate first render on network sync: hand out the repository now
+  // (Drift-backed reads work immediately) and drain the inbox/flush the
+  // outbox in the background. InboxSyncService also ticks every 5s.
+  unawaited(() async {
+    try {
+      await repository.syncInbox();
+      await repository.flushOutgoing();
+    } on Object catch (_) {
+      // Retried by InboxSyncService ticks.
+    }
+  }());
   return repository;
 });
 

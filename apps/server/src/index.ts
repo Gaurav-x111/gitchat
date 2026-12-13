@@ -1,5 +1,7 @@
 //! Minimal GitChat Cloudflare Worker server
 import { Hono } from 'hono';
+import { registerBotRoutes, tryHandleBotAuthCallback } from './bots/routes';
+import { resolveDbUserId } from './bots/store';
 
 export interface Env {
   GITCHAT_D1: D1Database;
@@ -7,7 +9,14 @@ export interface Env {
   GITHUB_CLIENT_ID: string;
   GITHUB_CLIENT_SECRET: string;
   MOCK_MODE: string;
-  CALL_ROOM: DurableObjectStub;
+  CALL_ROOM: DurableObjectNamespace;
+  USER_HUB: DurableObjectNamespace;
+  GITHUB_APP_WEBHOOK_SECRET?: string;
+  BOT_TOKEN_ENC_KEY?: string;
+  GITHUB_APP_ID?: string;
+  GITHUB_APP_PRIVATE_KEY?: string;
+  GITHUB_APP_CLIENT_SECRET?: string;
+  GITHUB_APP_CLIENT_ID?: string;
 }
 
 const app = new Hono<{Bindings: Env}>();
@@ -147,6 +156,10 @@ app.get('/health', async (c) => {
 
 //! ---------- GitHub OAuth callback relay ----------
 app.get('/auth/github/callback', async (c) => {
+  // GitHub App bot_auth flow lands here (the App's only whitelisted
+  // redirect URI); signed bot state is handled before the loopback relay.
+  const botHandled = await tryHandleBotAuthCallback(c);
+  if (botHandled) return botHandled;
   const { searchParams } = new URL(c.req.url);
   const code = searchParams.get('code');
   const state = searchParams.get('state');
@@ -237,10 +250,15 @@ app.post('/auth/github', async (c) => {
             // Column already exists; ignore duplicate column errors
           }
         }
+        // id + created_at are NOT NULL in the 0001 schema; omitting them made
+        // this upsert fail silently (caught above) so no D1 user row existed
+        // and every JWT-owner route (Explore mutations, /github/*) then 401'd
+        // or reported "GitHub token not stored". On re-auth the existing id
+        // is preserved (not overwritten by the fresh uuid).
         await db.prepare(
-          'INSERT INTO users (github_id, username, avatar_url, github_access_token) VALUES (?, ?, ?, ?) ' +
+          'INSERT INTO users (id, github_id, username, avatar_url, github_access_token, created_at) VALUES (?, ?, ?, ?, ?, ?) ' +
           'ON CONFLICT(github_id) DO UPDATE SET username=excluded.username, avatar_url=excluded.avatar_url, github_access_token=excluded.github_access_token'
-        ).bind(user.id, user.login, user.avatar_url ?? null, accessToken).run();
+        ).bind(crypto.randomUUID(), user.id, user.login, user.avatar_url ?? null, accessToken, Date.now()).run();
       }
     } catch (dbErr) {
       console.error('[auth/github] D1 upsert failed:', dbErr);
@@ -264,6 +282,107 @@ app.post('/auth/github', async (c) => {
   }
 });
 
+//! ---------- Current-user info incl. stored GitHub token (JWT owner only) ----------
+//! Lets the signed-in client hydrate its direct api.github.com calls with
+//! the user's own OAuth token (stored server-side at sign-in) instead of
+//! burning the unauthenticated per-IP rate limit. Never exposed unauthenticated.
+app.get('/auth/me', jwtAuthMiddleware, async (c) => {
+  const jwtUser = getJwtUser(c);
+  const sub = String(jwtUser?.sub ?? '');
+  const githubId = jwtUser?.github_id != null ? String(jwtUser.github_id) : sub;
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db) return c.json({ user: { username: sub }, github_access_token: null });
+  const base = 'SELECT username, github_id, avatar_url FROM users WHERE username = ? OR CAST(github_id AS TEXT) = ? LIMIT 1';
+  let row: any = null;
+  try {
+    row = await db.prepare(base).bind(sub, githubId).first<any>();
+  } catch { /* table shape variant */ }
+  let token: string | null = null;
+  if (row) {
+    try {
+      const withToken = await db
+        .prepare('SELECT github_access_token FROM users WHERE username = ? OR CAST(github_id AS TEXT) = ? LIMIT 1')
+        .bind(sub, githubId)
+        .first<any>();
+      token = withToken?.github_access_token ? String(withToken.github_access_token) : null;
+    } catch { token = null; }
+  }
+  let chatStatus: unknown = null;
+  if (row) {
+    try {
+      const withStatus = await db
+        .prepare('SELECT chat_status FROM users WHERE username = ? OR CAST(github_id AS TEXT) = ? LIMIT 1')
+        .bind(sub, githubId)
+        .first<any>();
+      chatStatus = parseChatStatus(withStatus?.chat_status);
+    } catch { chatStatus = null; }
+  }
+  return c.json({
+    user: row
+      ? { username: row.username, github_id: row.github_id, avatar_url: row.avatar_url ?? null }
+      : { username: sub },
+    github_access_token: token,
+    chat_status: chatStatus,
+  });
+});
+
+//! ---------- Chat status (presence inside GitChat; distinct from GitHub profile status) ----------
+function parseChatStatus(raw: unknown): Record<string, unknown> | null {
+  if (raw == null || raw === '') return null;
+  if (typeof raw === 'object') return raw as Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(String(raw));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch { return null; }
+}
+
+async function ensureChatStatusColumn(db: D1Database): Promise<void> {
+  try {
+    await db.prepare('ALTER TABLE users ADD COLUMN chat_status TEXT').run();
+  } catch { /* already exists (0003 migration / runtime ALTER) */ }
+}
+
+app.post('/auth/chat-status', jwtAuthMiddleware, async (c) => {
+  const jwtUser = getJwtUser(c);
+  const sub = String(jwtUser?.sub ?? '');
+  const githubId = jwtUser?.github_id != null ? String(jwtUser.github_id) : sub;
+  const body = await c.req.json().catch(() => ({}));
+  const incoming = (body?.chat_status && typeof body.chat_status === 'object')
+    ? body.chat_status
+    : body;
+  const chatStatus = incoming == null || (typeof incoming === 'object' && !incoming.preset && !incoming.emoji && !incoming.text)
+    ? null
+    : {
+        preset: String(incoming.preset ?? 'custom').slice(0, 40),
+        emoji: String(incoming.emoji ?? '').slice(0, 16),
+        text: String(incoming.text ?? '').slice(0, 80),
+      };
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db) return c.json({ ok: true, chat_status: chatStatus });
+  await ensureChatStatusColumn(db);
+  await db.prepare(
+    'UPDATE users SET chat_status = ? WHERE username = ? OR CAST(github_id AS TEXT) = ? OR id = ?',
+  ).bind(chatStatus ? JSON.stringify(chatStatus) : null, sub, githubId, sub).run();
+  return c.json({ ok: true, chat_status: chatStatus });
+});
+
+app.get('/auth/chat-status/:username', jwtAuthMiddleware, async (c) => {
+  const username = String(c.req.param('username') ?? '');
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db || !username) return c.json({ username, chat_status: null });
+  await ensureChatStatusColumn(db);
+  let row: any = null;
+  try {
+    row = await db.prepare(
+      'SELECT username, chat_status FROM users WHERE username = ? OR id = ? LIMIT 1',
+    ).bind(username, username).first<any>();
+  } catch { /* table shape variant */ }
+  return c.json({
+    username: row?.username ?? username,
+    chat_status: parseChatStatus(row?.chat_status),
+  });
+});
+
 //! ---------- Protected routes (JWT required in production; X-User-Id fallback in mock) ----------
 app.use('/inbox', jwtAuthMiddleware);
 app.use('/inbox/*', jwtAuthMiddleware);
@@ -274,44 +393,410 @@ app.use('/groups/*', jwtAuthMiddleware);
 app.use('/ws/call', jwtAuthMiddleware);
 app.use('/ws/call/*', jwtAuthMiddleware);
 
-//! ---------- Write-protected Explore routes (JWT required) ----------
-app.post('/explore/posts', jwtAuthMiddleware, async (c) => {
-  const jwtUser = getJwtUser(c);
-  const authorUsername = (jwtUser?.sub as string) || 'unknown';
-  const body = await c.req.json().catch(() => ({}));
-  const content = (body?.body ?? body?.content ?? '').toString().trim();
-  if (!content) {
-    return c.json({ error: 'Post body is required' }, 400);
+//! ---------- Explore posts (D1-backed) ----------
+const EXPLORE_POST_SELECT = `
+  SELECT p.id, p.author_id, p.body, p.media_type, p.media_url, p.link_json,
+         p.created_at,
+         u.username AS author_username,
+         (SELECT COUNT(*) FROM likes l WHERE l.post_id = p.id) AS like_count,
+         (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id) AS comment_count,
+         (SELECT COUNT(*) FROM likes l WHERE l.post_id = p.id AND l.user_id = ?) AS liked_flag,
+         (EXISTS (SELECT 1 FROM saved_posts sp WHERE sp.post_id = p.id AND sp.user_id = ?)) AS saved_flag
+    FROM posts p JOIN users u ON u.id = p.author_id`;
+
+function explorePostView(row: any): Record<string, unknown> {
+  const createdIso = new Date(Number(row.created_at)).toISOString();
+  const mediaUrl = row.media_url ?? null;
+  const linkMeta = (() => {
+    if (!row.link_json) return null;
+    try { return JSON.parse(String(row.link_json)); } catch { return null; }
+  })();
+  return {
+    id: row.id,
+    author_id: row.author_id,
+    author_username: row.author_username,
+    authorUsername: row.author_username,
+    author_login: row.author_username,
+    authorLogin: row.author_username,
+    username: row.author_username,
+    body: row.body,
+    content: row.body,
+    media_type: row.media_type,
+    media_url: mediaUrl,
+    image_url: row.media_type === 'photo' ? mediaUrl : null,
+    gif_url: row.media_type === 'gif' ? mediaUrl : null,
+    link_meta: linkMeta,
+    link_json: linkMeta,
+    link_url: linkMeta?.url ?? null,
+    like_count: Number(row.like_count ?? 0),
+    likes_count: Number(row.like_count ?? 0),
+    comment_count: Number(row.comment_count ?? 0),
+    comments_count: Number(row.comment_count ?? 0),
+    is_liked: Number(row.liked_flag ?? 0) > 0,
+    liked_by_me: Number(row.liked_flag ?? 0) > 0,
+    saved_by_me: Number(row.saved_flag ?? 0) > 0,
+    savedByMe: Number(row.saved_flag ?? 0) > 0,
+    created_at: createdIso,
+    createdAt: createdIso,
+  };
+}
+
+/** Register @mentions found in text (skips self + unknown users + dupes). */
+async function registerMentions(
+  db: D1Database,
+  opts: { authorId: string; postId: string; commentId?: string | null; text: string; createdAt: number },
+): Promise<number> {
+  const mentioned = new Set<string>();
+  for (const match of opts.text.matchAll(/@([A-Za-z0-9_-]+)/g)) {
+    mentioned.add(match[1].toLowerCase());
   }
-  const title = (body?.title ?? body?.filename ?? null) as string | null;
-  const createdAt = new Date().toISOString();
-  const id = 'post-' + Math.random().toString(36).slice(2, 10);
+  let registered = 0;
+  for (const login of mentioned) {
+    let user: any = null;
+    try {
+      user = await db
+        .prepare("SELECT id FROM users WHERE lower(replace(username, '@', '')) = ? LIMIT 1")
+        .bind(login)
+        .first<any>();
+    } catch { /* unknown user / table variant */ }
+    const mentionedUserId = user?.id != null ? String(user.id) : '';
+    if (!mentionedUserId || mentionedUserId === opts.authorId) continue;
+    let existing: any = null;
+    if (opts.commentId) {
+      try {
+        existing = await db
+          .prepare('SELECT id FROM mentions WHERE mentioned_user_id = ? AND comment_id = ? LIMIT 1')
+          .bind(mentionedUserId, opts.commentId)
+          .first();
+      } catch { /* fall through to insert */ }
+    }
+    if (existing) continue;
+    await db
+      .prepare(
+        'INSERT INTO mentions (id, mentioned_user_id, post_id, comment_id, author_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .bind(crypto.randomUUID(), mentionedUserId, opts.postId, opts.commentId ?? null, opts.authorId, opts.createdAt)
+      .run();
+    registered += 1;
+  }
+  return registered;
+}
+
+/** Mention registration must never delay the HTTP response: run it via
+ * waitUntil with a 3s ceiling so downstream slowness can't time out the
+ * client (comment POST previously blocked on this + profile lookups). */
+function scheduleMentionRegistration(c: any, db: D1Database, opts: Parameters<typeof registerMentions>[1]): void {
+  const work = (async () => {
+    try {
+      await Promise.race([
+        registerMentions(db, opts),
+        new Promise((resolve) => setTimeout(resolve, 3000)),
+      ]);
+    } catch (err) {
+      console.error('[explore] registerMentions failed', err);
+    }
+  })();
+  try {
+    c.executionCtx?.waitUntil(work);
+  } catch { /* no execution ctx (some runtimes): work continues fire-and-forget */ }
+}
+
+function exploreCommentView(row: any): Record<string, unknown> {
+  const createdIso = new Date(Number(row.created_at)).toISOString();
+  return {
+    id: row.id,
+    post_id: row.post_id,
+    author_id: row.author_id,
+    author_username: row.author_username,
+    authorUsername: row.author_username,
+    body: row.body,
+    content: row.body,
+    created_at: createdIso,
+    createdAt: createdIso,
+  };
+}
+
+async function exploreViewer(c: any): Promise<{ userId: string | null; username: string }> {
+  const jwtUser = getJwtUser(c);
+  const username = (jwtUser?.sub as string) || '';
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db || !username) return { userId: null, username };
+  const userId = await resolveDbUserId(db, jwtUser);
+  return { userId, username };
+}
+
+async function exploreAuthedUser(c: any) {
+  const { userId, username } = await exploreViewer(c);
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db || !userId) return null;
+  const jwtUser = getJwtUser(c);
+  const githubId = jwtUser?.github_id != null ? String(jwtUser.github_id) : String(userId);
+  // Resolve by id OR username OR github_id: resolveDbUserId falls back to the
+  // raw JWT sub (the GitHub login) when no row matches, and legacy rows may
+  // carry that login (or a NULL id) instead of a uuid. Matching only on id
+  // made those users 401 "User not found" on every Explore mutation.
+  let row: any = null;
+  try {
+    row = await db.prepare(
+      'SELECT id, username, github_id FROM users WHERE id = ? OR username = ? OR CAST(github_id AS TEXT) = ? LIMIT 1',
+    ).bind(String(userId), String(username ?? userId), githubId).first<any>();
+  } catch { /* table shape variant */ }
+  if (!row) return null;
+  let canonicalId = row.id != null && String(row.id) !== '' ? String(row.id) : '';
+  if (!canonicalId) {
+    // Legacy row with a NULL id (pre-fix upsert): backfill it with the login
+    // so posts.author_id (FK -> users.id) can reference this user.
+    canonicalId = String(row.username ?? username ?? userId);
+    try {
+      await db.prepare('UPDATE users SET id = ? WHERE github_id = ?').bind(canonicalId, row.github_id).run();
+    } catch { /* best effort */ }
+  }
+  // Prefer the canonical D1 username; the JWT `sub` may be an id whose
+  // format changed across token issuers.
+  return { db, userId: canonicalId, username: String(row.username ?? username ?? '') };
+}
+
+/** Max accepted media_url payload (~330 KB decoded) — keeps base64 data
+ *  URIs safely under D1's SQL statement size limit. The client compresses
+ *  to JPEG q75 / ≤1080px / <300 KB before upload; anything far larger is
+ *  rejected here instead of failing obscurely inside D1. */
+const EXPLORE_MAX_MEDIA_URL_CHARS = 450_000;
+
+function exploreIsAuthor(post: { author_id: unknown; author_username?: unknown }, auth: { userId: string; username: string }): boolean {
+  if (String(post.author_id) === String(auth.userId)) return true;
+  const login = String(auth.username ?? '').toLowerCase();
+  if (!login) return false;
+  const byUsername = String(post.author_username ?? '').toLowerCase();
+  if (byUsername && byUsername === login) return true;
+  // Legacy rows stored the GitHub login in author_id instead of users.id.
+  return String(post.author_id ?? '').toLowerCase() === login;
+}
+
+app.post('/explore/posts', jwtAuthMiddleware, async (c) => {
+  const auth = await exploreAuthedUser(c);
+  if (!auth) return c.json({ error: 'User not found' }, 401);
+  const body = await c.req.json().catch(() => ({}));
+  const content = String(body?.body ?? body?.content ?? '').trim();
+  if (!content) return c.json({ error: 'Post body is required' }, 400);
+  if (content.length > 500) return c.json({ error: 'Post body must be 500 characters or fewer' }, 400);
+  const mediaType = String(body?.media_type ?? 'none');
+  if (!['none', 'photo', 'gif', 'link'].includes(mediaType)) {
+    return c.json({ error: 'Invalid media_type' }, 400);
+  }
+  const mediaUrl =
+    mediaType === 'photo' || mediaType === 'gif'
+      ? (body?.media_url ?? body?.image_url ?? body?.gif_url ?? null)
+      : null;
+  if ((mediaType === 'photo' || mediaType === 'gif') && !mediaUrl) {
+    return c.json({ error: 'media_url is required for photo/gif posts' }, 400);
+  }
+  if (typeof mediaUrl === 'string' && mediaUrl.length > EXPLORE_MAX_MEDIA_URL_CHARS) {
+    return c.json({ error: 'Image is too large. Please choose a smaller image (under 300 KB after compression).' }, 413);
+  }
+  const linkJson =
+    mediaType === 'link' && body?.link_json
+      ? JSON.stringify(body.link_json)
+      : mediaType === 'link' && (body?.link_meta || body?.link)
+        ? JSON.stringify(body.link_meta ?? body.link)
+        : mediaType === 'link' && typeof body?.link_url === 'string' && body.link_url
+          ? JSON.stringify({ url: String(body.link_url), title: String(body.link_url) })
+          : null;
+  const id = crypto.randomUUID();
+  const createdAt = Date.now();
+  await auth.db
+    .prepare(
+      'INSERT INTO posts (id, author_id, body, media_type, media_url, link_json, like_count, comment_count, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)',
+    )
+    .bind(id, auth.userId, content, mediaType, mediaUrl, linkJson, createdAt)
+    .run();
+  const row = await auth.db
+    .prepare(`${EXPLORE_POST_SELECT} WHERE p.id = ?`)
+    .bind(auth.userId, auth.userId, id)
+    .first<any>();
+  return c.json({ success: true, post: explorePostView(row) }, 201);
+});
+
+app.patch('/explore/posts/:id', jwtAuthMiddleware, async (c) => {
+  const auth = await exploreAuthedUser(c);
+  if (!auth) return c.json({ error: 'User not found' }, 401);
+  const postId = c.req.param('id');
+  const existing = await auth.db
+    .prepare(`${EXPLORE_POST_SELECT} WHERE p.id = ?`)
+    .bind(auth.userId, auth.userId, postId)
+    .first<any>();
+  if (!existing) return c.json({ error: 'Post not found' }, 404);
+  if (!exploreIsAuthor(existing, auth)) return c.json({ error: 'Only the author can edit this post' }, 403);
+  const body = await c.req.json().catch(() => ({}));
+  const content = String(body?.body ?? body?.content ?? '').trim();
+  if (!content) return c.json({ error: 'Post body is required' }, 400);
+  if (content.length > 500) return c.json({ error: 'Post body must be 500 characters or fewer' }, 400);
+  await auth.db.prepare('UPDATE posts SET body = ? WHERE id = ?').bind(content, postId).run();
+  const row = await auth.db
+    .prepare(`${EXPLORE_POST_SELECT} WHERE p.id = ?`)
+    .bind(auth.userId, auth.userId, postId)
+    .first<any>();
+  return c.json({ success: true, post: explorePostView(row) });
+});
+
+app.post('/explore/posts/:id/like', jwtAuthMiddleware, async (c) => {
+  const auth = await exploreAuthedUser(c);
+  if (!auth) return c.json({ error: 'User not found' }, 401);
+  const postId = c.req.param('id');
+  const post = await auth.db.prepare('SELECT id FROM posts WHERE id = ?').bind(postId).first();
+  if (!post) return c.json({ error: 'Post not found' }, 404);
+  const body = await c.req.json().catch(() => ({}));
+  const existing = await auth.db
+    .prepare('SELECT post_id FROM likes WHERE post_id = ? AND user_id = ?')
+    .bind(postId, auth.userId)
+    .first();
+  const desired = typeof body?.liked === 'boolean' ? body.liked : !existing;
+  if (desired && !existing) {
+    await auth.db.prepare('INSERT INTO likes (post_id, user_id, created_at) VALUES (?, ?, ?)')
+      .bind(postId, auth.userId, Date.now()).run();
+  } else if (!desired && existing) {
+    await auth.db.prepare('DELETE FROM likes WHERE post_id = ? AND user_id = ?')
+      .bind(postId, auth.userId).run();
+  }
+  const countRow = await auth.db
+    .prepare('SELECT COUNT(*) AS n FROM likes WHERE post_id = ?')
+    .bind(postId).first<any>();
+  const likeCount = Number(countRow?.n ?? 0);
+  await auth.db.prepare('UPDATE posts SET like_count = ? WHERE id = ?').bind(likeCount, postId).run();
+  return c.json({ ok: true, liked: desired, like_count: likeCount, likes_count: likeCount });
+});
+
+app.post('/explore/posts/:id/comments', jwtAuthMiddleware, async (c) => {
+  const auth = await exploreAuthedUser(c);
+  if (!auth) return c.json({ error: 'User not found' }, 401);
+  const postId = c.req.param('id');
+  const post = await auth.db.prepare('SELECT id FROM posts WHERE id = ?').bind(postId).first();
+  if (!post) return c.json({ error: 'Post not found' }, 404);
+  const body = await c.req.json().catch(() => ({}));
+  const content = String(body?.body ?? body?.content ?? '').trim();
+  if (!content) return c.json({ error: 'Comment body is required' }, 400);
+  if (content.length > 500) return c.json({ error: 'Comment must be 500 characters or fewer' }, 400);
+  const id = crypto.randomUUID();
+  const createdAt = Date.now();
+  await auth.db
+    .prepare('INSERT INTO comments (id, post_id, author_id, body, created_at) VALUES (?, ?, ?, ?, ?)')
+    .bind(id, postId, auth.userId, content, createdAt)
+    .run();
+  const countRow = await auth.db
+    .prepare('SELECT COUNT(*) AS n FROM comments WHERE post_id = ?')
+    .bind(postId).first<any>();
+  const commentCount = Number(countRow?.n ?? 0);
+  await auth.db.prepare('UPDATE posts SET comment_count = ? WHERE id = ?').bind(commentCount, postId).run();
+  scheduleMentionRegistration(c, auth.db, {
+    authorId: auth.userId, postId, commentId: id, text: content, createdAt,
+  });
   return c.json({
+    ok: true,
     success: true,
-    post: {
-      id,
-      author_username: authorUsername,
-      authorUsername: authorUsername,
-      title,
-      body,
-      content,
-      created_at: createdAt,
-      createdAt: createdAt,
-      likes_count: 0,
-      comments_count: 0,
-      liked_by_me: false,
+    comment_count: commentCount,
+    comments_count: commentCount,
+    comment: {
+      id, post_id: postId, author_id: auth.userId, author_username: auth.username,
+      authorUsername: auth.username, body: content, content,
+      created_at: new Date(createdAt).toISOString(), createdAt: new Date(createdAt).toISOString(),
     },
   }, 201);
 });
 
-app.post('/explore/posts/:id/like', jwtAuthMiddleware, async (c) => {
-  const body = await c.req.json();
-  return c.json({ success: true, liked: !!body?.liked, like_count: 0 });
+app.patch('/explore/posts/:id/comments/:commentId', jwtAuthMiddleware, async (c) => {
+  const auth = await exploreAuthedUser(c);
+  if (!auth) return c.json({ error: 'User not found' }, 401);
+  const postId = c.req.param('id');
+  const commentId = c.req.param('commentId');
+  const selectComment = `
+    SELECT c.id, c.post_id, c.author_id, c.body, c.created_at, u.username AS author_username
+       FROM comments c JOIN users u ON u.id = c.author_id
+      WHERE c.id = ? AND c.post_id = ?`;
+  const existing = await auth.db.prepare(selectComment).bind(commentId, postId).first<any>();
+  if (!existing) return c.json({ error: 'Comment not found' }, 404);
+  if (!exploreIsAuthor(existing, auth)) return c.json({ error: 'Only the author can edit this comment' }, 403);
+  const body = await c.req.json().catch(() => ({}));
+  const content = String(body?.body ?? body?.content ?? '').trim();
+  if (!content) return c.json({ error: 'Comment body is required' }, 400);
+  if (content.length > 500) return c.json({ error: 'Comment must be 500 characters or fewer' }, 400);
+  await auth.db.prepare('UPDATE comments SET body = ? WHERE id = ?').bind(content, commentId).run();
+  scheduleMentionRegistration(c, auth.db, {
+    authorId: auth.userId, postId, commentId, text: content, createdAt: Date.now(),
+  });
+  const row = await auth.db.prepare(selectComment).bind(commentId, postId).first<any>();
+  return c.json({ success: true, comment: exploreCommentView(row) });
 });
 
-app.post('/explore/posts/:id/comments', jwtAuthMiddleware, async (c) => {
-  const body = await c.req.json();
-  return c.json({ success: true, comment: { id: 'c1', author_username: body?.author_username ?? 'unknown', body: body?.body ?? '', created_at: new Date().toISOString() } }, 201);
+app.delete('/explore/posts/:id/comments/:commentId', jwtAuthMiddleware, async (c) => {
+  const auth = await exploreAuthedUser(c);
+  if (!auth) return c.json({ error: 'User not found' }, 401);
+  const postId = c.req.param('id');
+  const commentId = c.req.param('commentId');
+  const existing = await auth.db
+    .prepare(
+      `SELECT c.id, c.author_id, u.username AS author_username
+         FROM comments c JOIN users u ON u.id = c.author_id
+        WHERE c.id = ? AND c.post_id = ?`,
+    )
+    .bind(commentId, postId)
+    .first<any>();
+  if (!existing) return c.json({ error: 'Comment not found' }, 404);
+  if (!exploreIsAuthor(existing, auth)) return c.json({ error: 'Only the author can delete this comment' }, 403);
+  await auth.db.prepare('DELETE FROM comments WHERE id = ?').bind(commentId).run();
+  const countRow = await auth.db
+    .prepare('SELECT COUNT(*) AS n FROM comments WHERE post_id = ?')
+    .bind(postId)
+    .first<any>();
+  const commentCount = Number(countRow?.n ?? 0);
+  await auth.db.prepare('UPDATE posts SET comment_count = ? WHERE id = ?').bind(commentCount, postId).run();
+  return c.json({ ok: true, success: true, comments_count: commentCount, comment_count: commentCount });
+});
+
+app.post('/explore/posts/:id/save', jwtAuthMiddleware, async (c) => {
+  const auth = await exploreAuthedUser(c);
+  if (!auth) return c.json({ error: 'User not found' }, 401);
+  const postId = c.req.param('id');
+  const post = await auth.db.prepare('SELECT id FROM posts WHERE id = ?').bind(postId).first();
+  if (!post) return c.json({ error: 'Post not found' }, 404);
+  await auth.db
+    .prepare('INSERT OR IGNORE INTO saved_posts (user_id, post_id) VALUES (?, ?)')
+    .bind(auth.userId, postId)
+    .run();
+  return c.json({ ok: true, saved: true });
+});
+
+app.delete('/explore/posts/:id/save', jwtAuthMiddleware, async (c) => {
+  const auth = await exploreAuthedUser(c);
+  if (!auth) return c.json({ error: 'User not found' }, 401);
+  const postId = c.req.param('id');
+  await auth.db
+    .prepare('DELETE FROM saved_posts WHERE user_id = ? AND post_id = ?')
+    .bind(auth.userId, postId)
+    .run();
+  return c.json({ ok: true, saved: false });
+});
+
+app.delete('/explore/posts/:id', jwtAuthMiddleware, async (c) => {
+  const auth = await exploreAuthedUser(c);
+  if (!auth) return c.json({ error: 'User not found' }, 401);
+  const postId = c.req.param('id');
+  const post = await auth.db
+    .prepare(
+      `SELECT p.id, p.author_id, u.username AS author_username
+         FROM posts p LEFT JOIN users u ON u.id = p.author_id
+        WHERE p.id = ?`,
+    )
+    .bind(postId).first<any>();
+  if (!post) return c.json({ error: 'Post not found' }, 404);
+  // Ownership matches by users.id OR GitHub login (case-insensitive), so
+  // posts created before/after token+ID format changes stay deletable.
+  if (!exploreIsAuthor(post, auth)) {
+    return c.json({ error: 'Only the author can delete this post' }, 403);
+  }
+  // Explicit child cleanup (do not rely solely on FK cascade in D1).
+  await auth.db.prepare('DELETE FROM likes WHERE post_id = ?').bind(postId).run();
+  await auth.db.prepare('DELETE FROM comments WHERE post_id = ?').bind(postId).run();
+  await auth.db.prepare('DELETE FROM posts WHERE id = ?').bind(postId).run();
+  return c.json({ ok: true, deleted_id: postId, deleted: postId });
 });
 
 //! ---------- Public-read Explore routes (optional auth) ----------
@@ -319,78 +804,132 @@ app.use('/explore', optionalAuthMiddleware);
 app.use('/explore/*', optionalAuthMiddleware);
 
 app.get('/explore/posts', async (c) => {
-  const jwtUser = getJwtUser(c);
-  const likedByMe = jwtUser ? (jwtUser.sub as string) : null;
-  const now = new Date().toISOString();
-  const posts = [
-    {
-      id: 'post-octocat',
-      author_username: 'octocat',
-      authorUsername: 'octocat',
-      title: null,
-      body: 'Shipped iroh QUIC transport behind a single Dart interface. Swapping engines is now a one-line change.',
-      content: 'Shipped iroh QUIC transport behind a single Dart interface. Swapping engines is now a one-line change.',
-      created_at: now,
-      createdAt: now,
-      likes_count: 0,
-      comments_count: 0,
-      liked_by_me: false,
-    },
-    {
-      id: 'post-sindresorhus',
-      author_username: 'sindresorhus',
-      authorUsername: 'sindresorhus',
-      title: null,
-      body: 'Reminder: compress screenshots to WebP under 200KB before posting. Your peers will thank you.',
-      content: 'Reminder: compress screenshots to WebP under 200KB before posting. Your peers will thank you.',
-      created_at: now,
-      createdAt: now,
-      likes_count: 0,
-      comments_count: 0,
-      liked_by_me: false,
-    },
-    {
-      id: 'post-gaearon',
-      author_username: 'gaearon',
-      authorUsername: 'gaearon',
-      title: null,
-      body: 'Anyone else building a master-detail layout that actually works at 360px and 1440px?',
-      content: 'Anyone else building a master-detail layout that actually works at 360px and 1440px?',
-      created_at: now,
-      createdAt: now,
-      likes_count: 0,
-      comments_count: 0,
-      liked_by_me: false,
-    },
-  ];
-  return c.json({ posts, total: posts.length });
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db) return c.json({ posts: [], total: 0 });
+  const { userId } = await exploreViewer(c);
+  let limit = Number(c.req.query('limit') ?? 20);
+  if (!Number.isFinite(limit) || limit <= 0) limit = 20;
+  limit = Math.min(50, Math.floor(limit));
+  const before = c.req.query('before');
+  const rows = await db
+    .prepare(`${EXPLORE_POST_SELECT} ORDER BY p.created_at DESC, p.id DESC LIMIT ?`)
+    .bind(userId ?? '', userId ?? '', limit)
+    .all<any>();
+  let all = rows.results ?? [];
+  if (before) {
+    const idx = all.findIndex((r: any) => String(r.id) === before);
+    if (idx >= 0) all = all.slice(idx + 1);
+  }
+  const page = all.slice(0, limit);
+  return c.json({ posts: page.map(explorePostView), total: all.length });
 });
 
 app.get('/explore/posts/:id', async (c) => {
-  const id = c.req.param('id');
-  return c.json({
-    post: {
-      id,
-      author_username: 'octocat',
-      authorUsername: 'octocat',
-      title: null,
-      body: 'Sample post content.',
-      content: 'Sample post content.',
-      created_at: new Date().toISOString(),
-      createdAt: new Date().toISOString(),
-      likes_count: 0,
-      comments_count: 0,
-      liked_by_me: false,
-    },
-  });
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db) return c.json({ error: 'Post not found' }, 404);
+  const { userId } = await exploreViewer(c);
+  const postId = c.req.param('id');
+  const row = await db
+    .prepare(`${EXPLORE_POST_SELECT} WHERE p.id = ?`)
+    .bind(userId ?? '', userId ?? '', postId)
+    .first<any>();
+  if (!row) return c.json({ error: 'Post not found' }, 404);
+  const commentRows = await db
+    .prepare(
+      `SELECT c.id, c.post_id, c.author_id, c.body, c.created_at, u.username AS author_username
+         FROM comments c JOIN users u ON u.id = c.author_id
+        WHERE c.post_id = ? ORDER BY c.created_at ASC, c.id ASC`,
+    )
+    .bind(postId)
+    .all<any>();
+  const comments = (commentRows.results ?? []).map(exploreCommentView);
+  const post = explorePostView(row);
+  post.comments_count = comments.length;
+  post.comment_count = comments.length;
+  return c.json({ post, comments, total: comments.length });
 });
 
 app.get('/explore/posts/:id/comments', async (c) => {
-  return c.json({ comments: [], total: 0 });
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db) return c.json({ comments: [], total: 0 });
+  const postId = c.req.param('id');
+  const commentRows = await db
+    .prepare(
+      `SELECT c.id, c.post_id, c.author_id, c.body, c.created_at, u.username AS author_username
+         FROM comments c JOIN users u ON u.id = c.author_id
+        WHERE c.post_id = ? ORDER BY c.created_at ASC, c.id ASC`,
+    )
+    .bind(postId)
+    .all<any>();
+  const comments = (commentRows.results ?? []).map(exploreCommentView);
+  return c.json({ comments, total: comments.length });
 });
 
 app.get('/explore/mentions', async (c) => {
-  return c.json({ mentions: [], total: 0 });
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  const { userId } = await exploreViewer(c);
+  if (!db || !userId) return c.json({ mentions: [], total: 0 });
+  const rows = await db
+    .prepare('SELECT * FROM mentions WHERE mentioned_user_id = ? ORDER BY created_at DESC LIMIT 50')
+    .bind(userId)
+    .all<any>();
+  const mentions = (rows.results ?? []).map((m: any) => ({
+    ...m,
+    created_at: m.created_at != null ? new Date(Number(m.created_at)).toISOString() : m.created_at,
+  }));
+  return c.json({ mentions, total: mentions.length });
+});
+
+app.get('/explore/saved', async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db) return c.json({ posts: [], total: 0 });
+  const { userId } = await exploreViewer(c);
+  if (!userId) return c.json({ ok: false, posts: [], total: 0, error: 'Sign in to see saved posts' }, 401);
+  const rows = await db
+    .prepare(
+      `SELECT p.id, p.author_id, p.body, p.media_type, p.media_url, p.link_json,
+              p.created_at,
+              u.username AS author_username,
+              (SELECT COUNT(*) FROM likes l WHERE l.post_id = p.id) AS like_count,
+              (SELECT COUNT(*) FROM comments cm WHERE cm.post_id = p.id) AS comment_count,
+              (SELECT COUNT(*) FROM likes l WHERE l.post_id = p.id AND l.user_id = ?) AS liked_flag,
+              1 AS saved_flag
+         FROM saved_posts sp
+         JOIN posts p ON p.id = sp.post_id
+         JOIN users u ON u.id = p.author_id
+        WHERE sp.user_id = ?
+        ORDER BY sp.created_at DESC, p.created_at DESC`,
+    )
+    .bind(userId, userId)
+    .all<any>();
+  const posts = (rows.results ?? []).map(explorePostView);
+  return c.json({ ok: true, posts, total: posts.length });
+});
+
+app.get('/explore/posts/:id/likes', async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db) return c.json({ ok: true, likes: [] });
+  const postId = c.req.param('id');
+  const rows = await db
+    .prepare(
+      `SELECT l.user_id, l.created_at, u.username AS login, u.avatar_url
+         FROM likes l JOIN users u ON u.id = l.user_id
+        WHERE l.post_id = ?
+        ORDER BY l.created_at DESC`,
+    )
+    .bind(postId)
+    .all<any>();
+  const likes = (rows.results ?? []).map((r: any) => ({
+    user_id: r.user_id,
+    login: r.login,
+    name: r.login,
+    avatar_url:
+      r.avatar_url && String(r.avatar_url).length > 0
+        ? r.avatar_url
+        : `https://github.com/${encodeURIComponent(String(r.login ?? ''))}.png?size=120`,
+    created_at: r.created_at != null ? new Date(Number(r.created_at)).toISOString() : null,
+  }));
+  return c.json({ ok: true, likes, total: likes.length });
 });
 
 app.post('/explore/unfurl', async (c) => {
@@ -528,7 +1067,7 @@ async function getGitHubToken(db: D1Database | undefined, username: string): Pro
     // Try looking up by username first, then by id (jwtUser.sub can be either)
     const result = await db.prepare(
       'SELECT github_access_token FROM users WHERE username = ? OR id = ?'
-    ).bind(username).bind(username).first();
+    ).bind(username, username).first();
     if (result && typeof result === 'object' && 'github_access_token' in result) {
       return (result as Record<string, unknown>).github_access_token as string | null;
     }
@@ -548,6 +1087,32 @@ async function githubFetch(token: string, path: string, init?: RequestInit): Pro
       ...(init?.headers ?? {}),
     },
   });
+}
+
+/**
+ * Public GitHub fetch for proxy reads when the caller has no JWT / stored
+ * token: uses the proper app User-Agent instead of failing with 401, so
+ * public profiles/repos/README/contents always render (client additionally
+ * falls back to direct api.github.com with its own token).
+ */
+async function githubFetchPublic(path: string, init?: RequestInit): Promise<Response> {
+  return fetch('https://api.github.com' + path, {
+    ...init,
+    headers: {
+      'User-Agent': 'GitChat-App',
+      Accept: 'application/vnd.github+json',
+      ...(init?.headers ?? {}),
+    },
+  });
+}
+
+/** Stored-token fetch when available, public fetch otherwise. */
+async function githubFetchMaybeToken(
+  token: string | null,
+  path: string,
+  init?: RequestInit,
+): Promise<Response> {
+  return token ? githubFetch(token, path, init) : githubFetchPublic(path, init);
 }
 
 //! ---------- GitHub proxy routes (protected) ----------
@@ -581,7 +1146,112 @@ app.get('/github/repos', jwtAuthMiddleware, async (c) => {
   });
 });
 
-app.get('/github/repos/:owner/:repo/contents', jwtAuthMiddleware, async (c) => {
+//! ---------- GitHub user profile + README proxy (caller's stored token) ----------
+//! Routing profile/README reads through here keeps them on the caller's
+//! 5,000 req/hr authenticated quota instead of the 60 req/hr unauthenticated
+//! per-IP limit that made @username profiles 403 ("profile not found").
+app.get('/github/users/:username', optionalAuthMiddleware, async (c) => {
+  const jwtUser = getJwtUser(c);
+  const caller = (jwtUser?.sub as string) || '';
+  const username = c.req.param('username');
+  const db = c.env.GITCHAT_D1;
+  const token = caller ? await getGitHubToken(db, caller) : null;
+  const res = await githubFetchMaybeToken(token, `/users/${encodeURIComponent(username)}`);
+  if (!res.ok) {
+    return c.json({ user: null, error: 'Failed to fetch GitHub user' }, res.status as any);
+  }
+  const u = (await res.json()) as Record<string, unknown>;
+  return c.json({
+    user: {
+      login: u.login,
+      username: u.login,
+      name: u.name ?? null,
+      bio: u.bio ?? null,
+      avatar_url: u.avatar_url ?? null,
+      html_url: u.html_url ?? null,
+      company: u.company ?? null,
+      location: u.location ?? null,
+      blog: u.blog ?? null,
+      twitter_username: u.twitter_username ?? null,
+      followers: u.followers ?? 0,
+      following: u.following ?? 0,
+      public_repos: u.public_repos ?? 0,
+      public_gists: u.public_gists ?? 0,
+      created_at: u.created_at ?? null,
+    },
+  });
+});
+
+app.get('/github/users/:username/readme', optionalAuthMiddleware, async (c) => {
+  const jwtUser = getJwtUser(c);
+  const caller = (jwtUser?.sub as string) || '';
+  const username = c.req.param('username');
+  const db = c.env.GITCHAT_D1;
+  const token = caller ? await getGitHubToken(db, caller) : null;
+  const ref = c.req.query('ref') ?? '';
+  const res = await githubFetchMaybeToken(
+    token,
+    `/repos/${encodeURIComponent(username)}/${encodeURIComponent(username)}/readme${ref ? '?ref=' + encodeURIComponent(ref) : ''}`,
+    { headers: { Accept: 'application/vnd.github.raw+json' } },
+  );
+  if (!res.ok) {
+    return c.json({ content: null, html_url: null, error: 'README not found' }, res.status as any);
+  }
+  const content = await res.text();
+  return c.json({ content, html_url: `https://github.com/${username}/${username}` });
+});
+
+app.get('/github/repos/:owner/:repo', optionalAuthMiddleware, async (c) => {
+  const jwtUser = getJwtUser(c);
+  const caller = (jwtUser?.sub as string) || '';
+  const owner = c.req.param('owner');
+  const repo = c.req.param('repo');
+  const db = c.env.GITCHAT_D1;
+  const token = caller ? await getGitHubToken(db, caller) : null;
+  const res = await githubFetchMaybeToken(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`);
+  if (!res.ok) {
+    return c.json({ repo: null, error: 'Failed to fetch repository' }, res.status as any);
+  }
+  const r = (await res.json()) as Record<string, unknown>;
+  return c.json({
+    repo: {
+      id: r.id,
+      name: r.name,
+      full_name: r.full_name,
+      owner: r.owner,
+      private: r.private,
+      description: r.description,
+      language: r.language,
+      stargazers_count: r.stargazers_count,
+      forks_count: r.forks_count,
+      html_url: r.html_url,
+      default_branch: r.default_branch,
+      updated_at: r.updated_at,
+    },
+  });
+});
+
+app.get('/github/repos/:owner/:repo/readme', optionalAuthMiddleware, async (c) => {
+  const jwtUser = getJwtUser(c);
+  const caller = (jwtUser?.sub as string) || '';
+  const owner = c.req.param('owner');
+  const repo = c.req.param('repo');
+  const db = c.env.GITCHAT_D1;
+  const token = caller ? await getGitHubToken(db, caller) : null;
+  const ref = c.req.query('ref') ?? '';
+  const res = await githubFetchMaybeToken(
+    token,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/readme${ref ? '?ref=' + encodeURIComponent(ref) : ''}`,
+    { headers: { Accept: 'application/vnd.github.raw+json' } },
+  );
+  if (!res.ok) {
+    return c.json({ content: null, html_url: null, error: 'README not found' }, res.status as any);
+  }
+  const content = await res.text();
+  return c.json({ content, html_url: `https://github.com/${owner}/${repo}` });
+});
+
+app.get('/github/repos/:owner/:repo/contents', optionalAuthMiddleware, async (c) => {
   const jwtUser = getJwtUser(c);
   const username = (jwtUser?.sub as string) || '';
   const owner = c.req.param('owner');
@@ -589,16 +1259,15 @@ app.get('/github/repos/:owner/:repo/contents', jwtAuthMiddleware, async (c) => {
   const path = c.req.query('path') ?? '';
   const ref = c.req.query('ref') ?? '';
   const db = c.env.GITCHAT_D1;
-  const token = await getGitHubToken(db, username);
-  if (!token) {
-    return c.json({ error: 'GitHub token not stored. Re-authenticate.' }, 401);
-  }
-  let url = `/repos/${owner}/${repo}/contents`;
-  if (path) url += '/' + path;
+  const token = username ? await getGitHubToken(db, username) : null;
+  const encodedPath = path
+    ? '/' + path.split('/').filter(Boolean).map(encodeURIComponent).join('/')
+    : '';
+  let url = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents${encodedPath}`;
   const qs: string[] = [];
   if (ref) qs.push('ref=' + encodeURIComponent(ref));
   if (qs.length) url += '?' + qs.join('&');
-  const res = await githubFetch(token, url);
+  const res = await githubFetchMaybeToken(token, url);
   if (!res.ok) {
     return c.json({ error: 'Failed to fetch contents' }, res.status as any);
   }
@@ -625,44 +1294,310 @@ app.get('/github/repos/:owner/:repo/contents', jwtAuthMiddleware, async (c) => {
   });
 });
 
+//! ---------- Repository sub-resource proxies (releases/issues/pulls/actions/commits/branches) ----------
+async function callerGitHubToken(c: any): Promise<string | null> {
+  const jwtUser = getJwtUser(c);
+  const caller = (jwtUser?.sub as string) || '';
+  return caller ? await getGitHubToken(c.env.GITCHAT_D1, caller) : null;
+}
+
+function repoPath(c: any, suffix: string): string {
+  return `/repos/${encodeURIComponent(c.req.param('owner'))}/${encodeURIComponent(c.req.param('repo'))}${suffix}`;
+}
+
+const ghUserShape = (u: any) =>
+  u ? { login: u.login, avatar_url: u.avatar_url ?? null, html_url: u.html_url ?? null } : null;
+
+app.get('/github/repos/:owner/:repo/releases', optionalAuthMiddleware, async (c) => {
+  const token = await callerGitHubToken(c);
+  const res = await githubFetchMaybeToken(token, repoPath(c, '/releases?per_page=20'));
+  if (!res.ok) return c.json({ ok: false, releases: [], error: 'Failed to fetch releases' }, res.status as any);
+  const data = (await res.json().catch(() => [])) as any[];
+  const releases = (Array.isArray(data) ? data : []).map((r: any) => ({
+    id: r.id,
+    tag_name: r.tag_name,
+    name: r.name,
+    body: r.body ?? null,
+    prerelease: Boolean(r.prerelease),
+    published_at: r.published_at ?? null,
+    html_url: r.html_url ?? null,
+    assets: (Array.isArray(r.assets) ? r.assets : []).map((a: any) => ({
+      id: a.id,
+      name: a.name,
+      size: a.size ?? 0,
+      download_count: a.download_count ?? 0,
+      content_type: a.content_type ?? null,
+      browser_download_url: a.browser_download_url ?? null,
+    })),
+  }));
+  return c.json({ ok: true, releases });
+});
+
+app.get('/github/repos/:owner/:repo/issues', optionalAuthMiddleware, async (c) => {
+  const token = await callerGitHubToken(c);
+  const state = c.req.query('state') || 'open';
+  const res = await githubFetchMaybeToken(token, repoPath(c, `/issues?state=${encodeURIComponent(state)}&per_page=30`));
+  if (!res.ok) return c.json({ ok: false, issues: [], error: 'Failed to fetch issues' }, res.status as any);
+  const data = (await res.json().catch(() => [])) as any[];
+  const issues = (Array.isArray(data) ? data : [])
+    .filter((i: any) => !i.pull_request)
+    .map((i: any) => ({
+      id: i.id,
+      number: i.number,
+      title: i.title,
+      body: i.body ?? null,
+      state: i.state,
+      html_url: i.html_url ?? null,
+      created_at: i.created_at ?? null,
+      updated_at: i.updated_at ?? null,
+      comments: i.comments ?? 0,
+      labels: (Array.isArray(i.labels) ? i.labels : []).map((l: any) =>
+        typeof l === 'string' ? { name: l, color: '' } : { name: l.name, color: l.color ?? '' },
+      ),
+      user: ghUserShape(i.user),
+    }));
+  return c.json({ ok: true, issues });
+});
+
+app.get('/github/repos/:owner/:repo/issues/:number/comments', optionalAuthMiddleware, async (c) => {
+  const token = await callerGitHubToken(c);
+  const number = encodeURIComponent(c.req.param('number'));
+  const res = await githubFetchMaybeToken(token, repoPath(c, `/issues/${number}/comments?per_page=50`));
+  if (!res.ok) return c.json({ ok: false, comments: [], error: 'Failed to fetch comments' }, res.status as any);
+  const data = (await res.json().catch(() => [])) as any[];
+  const comments = (Array.isArray(data) ? data : []).map((cm: any) => ({
+    id: cm.id,
+    body: cm.body ?? null,
+    html_url: cm.html_url ?? null,
+    created_at: cm.created_at ?? null,
+    user: ghUserShape(cm.user),
+  }));
+  return c.json({ ok: true, comments });
+});
+
+app.get('/github/repos/:owner/:repo/pulls', optionalAuthMiddleware, async (c) => {
+  const token = await callerGitHubToken(c);
+  const state = c.req.query('state') || 'open';
+  const res = await githubFetchMaybeToken(token, repoPath(c, `/pulls?state=${encodeURIComponent(state)}&per_page=30`));
+  if (!res.ok) return c.json({ ok: false, pulls: [], error: 'Failed to fetch pull requests' }, res.status as any);
+  const data = (await res.json().catch(() => [])) as any[];
+  const pulls = (Array.isArray(data) ? data : []).map((pr: any) => ({
+    id: pr.id,
+    number: pr.number,
+    title: pr.title,
+    body: pr.body ?? null,
+    state: pr.state,
+    draft: Boolean(pr.draft),
+    merged_at: pr.merged_at ?? null,
+    html_url: pr.html_url ?? null,
+    created_at: pr.created_at ?? null,
+    updated_at: pr.updated_at ?? null,
+    head: pr.head ? { ref: pr.head.ref, sha: pr.head.sha } : null,
+    base: pr.base ? { ref: pr.base.ref, sha: pr.base.sha } : null,
+    user: ghUserShape(pr.user),
+  }));
+  return c.json({ ok: true, pulls });
+});
+
+app.get('/github/repos/:owner/:repo/actions/runs', optionalAuthMiddleware, async (c) => {
+  const token = await callerGitHubToken(c);
+  const res = await githubFetchMaybeToken(token, repoPath(c, '/actions/runs?per_page=20'));
+  if (!res.ok) return c.json({ ok: false, workflow_runs: [], error: 'Failed to fetch workflow runs' }, res.status as any);
+  const data = (await res.json().catch(() => ({}))) as any;
+  const runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : [];
+  const workflow_runs = runs.map((r: any) => ({
+    id: r.id,
+    name: r.name,
+    status: r.status ?? null,
+    conclusion: r.conclusion ?? null,
+    head_branch: r.head_branch ?? null,
+    head_sha: r.head_sha ?? null,
+    display_title: r.display_title ?? null,
+    html_url: r.html_url ?? null,
+    created_at: r.created_at ?? null,
+    updated_at: r.updated_at ?? null,
+  }));
+  return c.json({ ok: true, workflow_runs });
+});
+
+app.get('/github/repos/:owner/:repo/commits', optionalAuthMiddleware, async (c) => {
+  const token = await callerGitHubToken(c);
+  const sha = c.req.query('sha') || c.req.query('branch') || 'main';
+  const res = await githubFetchMaybeToken(token, repoPath(c, `/commits?sha=${encodeURIComponent(sha)}&per_page=30`));
+  if (!res.ok) return c.json({ ok: false, commits: [], error: 'Failed to fetch commits' }, res.status as any);
+  const data = (await res.json().catch(() => [])) as any[];
+  const commits = (Array.isArray(data) ? data : []).map((cm: any) => ({
+    sha: cm.sha,
+    html_url: cm.html_url ?? null,
+    commit: {
+      message: cm.commit?.message ?? '',
+      author: cm.commit?.author
+        ? { name: cm.commit.author.name ?? '', date: cm.commit.author.date ?? null }
+        : null,
+    },
+    author: ghUserShape(cm.author),
+  }));
+  return c.json({ ok: true, commits });
+});
+
+app.get('/github/repos/:owner/:repo/branches', optionalAuthMiddleware, async (c) => {
+  const token = await callerGitHubToken(c);
+  const res = await githubFetchMaybeToken(token, repoPath(c, '/branches?per_page=50'));
+  if (!res.ok) return c.json({ ok: false, branches: [], error: 'Failed to fetch branches' }, res.status as any);
+  const data = (await res.json().catch(() => [])) as any[];
+  const branches = (Array.isArray(data) ? data : []).map((b: any) => ({
+    name: b.name,
+    commit: b.commit ? { sha: b.commit.sha } : null,
+  }));
+  return c.json({ ok: true, branches });
+});
+
+function shapeActivityRepo(r: Record<string, unknown> | null | undefined) {
+  if (!r) return null;
+  const owner = r.owner as Record<string, unknown> | undefined;
+  return {
+    id: r.id,
+    name: r.name,
+    full_name: r.full_name,
+    description: r.description ?? null,
+    language: r.language ?? null,
+    stargazers_count: r.stargazers_count ?? 0,
+    forks_count: r.forks_count ?? 0,
+    html_url: r.html_url ?? null,
+    default_branch: r.default_branch ?? null,
+    owner: owner
+      ? { login: owner.login, avatar_url: owner.avatar_url ?? null, html_url: owner.html_url ?? null }
+      : null,
+  };
+}
+
+function activityEventText(type: unknown, actorLogin: string, repoFullName: string): string {
+  const who = actorLogin ? `${actorLogin} ` : '';
+  switch (String(type ?? '')) {
+    case 'WatchEvent': return `${who}starred a repository`;
+    case 'CreateEvent': return `${who}created a repository`;
+    case 'ForkEvent': return `${who}forked a repository`;
+    case 'PushEvent': return `${who}pushed to ${repoFullName || 'a repository'}`;
+    case 'PullRequestEvent': return `${who}updated a pull request in ${repoFullName || 'a repository'}`;
+    case 'IssuesEvent': return `${who}updated an issue in ${repoFullName || 'a repository'}`;
+    case 'ReleaseEvent': return `${who}published a release in ${repoFullName || 'a repository'}`;
+    case 'PublicEvent': return `${who}made ${repoFullName || 'a repository'} public`;
+    case 'MemberEvent': return `${who}was added as a collaborator to ${repoFullName || 'a repository'}`;
+    default: return `${who}interacted with ${repoFullName || 'a repository'}`;
+  }
+}
+
 app.get('/github/activity', jwtAuthMiddleware, async (c) => {
   const jwtUser = getJwtUser(c);
   const username = (jwtUser?.sub as string) || '';
   const db = c.env.GITCHAT_D1;
   const token = await getGitHubToken(db, username);
   if (!token) {
-    return c.json({ events: [], trending: [], error: 'GitHub token not stored. Re-authenticate.' }, 401);
+    return c.json({ ok: false, events: [], recommended: [], trending: [], error: 'GitHub token not stored. Re-authenticate.' }, 401);
   }
-  const eventsRes = await githubFetch(token, `/users/${encodeURIComponent(username)}/received_events?per_page=30`);
-  let events: Record<string, unknown>[] = [];
-  if (eventsRes.ok) {
-    events = (await eventsRes.json()) as Record<string, unknown>[];
+
+  // Edge cache (3 min, keyed by login): repeat visits skip GitHub entirely.
+  const cache: any = (globalThis as any).caches?.default;
+  const cacheKey = new Request(
+    `https://gitchat-cache.local/github/activity/${encodeURIComponent(username)}`,
+  );
+  if (cache) {
+    const hit = await cache.match(cacheKey).catch(() => null);
+    if (hit) return hit;
   }
-  const trendingRes = await fetch('https://api.github.com/search/repositories?q=created:>2026-11-01&sort=stars&per_page=15', {
-    headers: { 'User-Agent': 'GitChat-Server', Accept: 'application/vnd.github+json' },
-  });
-  let trending: Record<string, unknown>[] = [];
-  if (trendingRes.ok) {
-    const trendingData = (await trendingRes.json()) as Record<string, unknown>;
-    trending = (trendingData.items as Record<string, unknown>[] ?? []).map((r) => ({
-      id: r.id,
-      name: r.name,
-      full_name: r.full_name,
-      description: r.description,
-      language: r.language,
-      stargazers_count: r.stargazers_count,
-    }));
+
+  const timeoutSignal = () => AbortSignal.timeout(3500);
+  // Events + Recommended are independent: fetch concurrently, not in a ladder.
+  const [eventsRes, recRes] = await Promise.all([
+    githubFetch(token, `/users/${encodeURIComponent(username)}/received_events?per_page=30`, {
+      signal: timeoutSignal(),
+    }).catch(() => null),
+    fetch('https://api.github.com/search/repositories?q=stars:>500&sort=updated&order=desc&per_page=10', {
+      headers: { 'User-Agent': 'GitChat-Server', Accept: 'application/vnd.github+json' },
+      signal: timeoutSignal(),
+    }).catch(() => null),
+  ]);
+
+  let rawEvents: Record<string, unknown>[] = [];
+  if (eventsRes?.ok) {
+    rawEvents = (await eventsRes.json().catch(() => [])) as Record<string, unknown>[];
+  } else {
+    console.error('[github/activity] received_events failed', { username, status: eventsRes?.status ?? 'fetch-error' });
   }
-  return c.json({
-    events: events.map((e) => ({
+
+  // Enrich top-8 unique event repos in bounded parallel (allSettled, per-request timeout).
+  const repoNameOf = (e: Record<string, unknown>) => {
+    const repo = e.repo as Record<string, unknown> | undefined;
+    return typeof repo?.name === 'string' ? repo.name : '';
+  };
+  const uniqueRepos = [...new Set(rawEvents.map(repoNameOf).filter(Boolean))].slice(0, 8);
+  const enriched = new Map<string, ReturnType<typeof shapeActivityRepo>>();
+  await Promise.allSettled(uniqueRepos.map(async (fullName) => {
+    const res = await githubFetch(token, `/repos/${fullName}`, { signal: timeoutSignal() });
+    if (res.ok) enriched.set(fullName, shapeActivityRepo((await res.json().catch(() => null)) as Record<string, unknown> | null));
+  }));
+
+  const events = rawEvents.map((e) => {
+    const actor = (e.actor as Record<string, unknown> | undefined) ?? {};
+    const fullName = repoNameOf(e);
+    const actorLogin = typeof actor.login === 'string' ? actor.login : '';
+    const shaped = enriched.get(fullName) ?? shapeActivityRepo(e.repo as Record<string, unknown>);
+    return {
       id: e.id,
       type: e.type,
-      actor: e.actor,
-      repo: e.repo,
+      text: activityEventText(e.type, actorLogin, fullName),
+      actor: { login: actorLogin, avatar_url: actor.avatar_url ?? null },
+      repo: shaped,
       created_at: e.created_at,
-    })),
-    trending,
+    };
   });
+
+  let recommended: ReturnType<typeof shapeActivityRepo>[] = [];
+  if (recRes?.ok) {
+    const data = (await recRes.json().catch(() => ({}))) as Record<string, unknown>;
+    recommended = ((data.items as Record<string, unknown>[] | undefined) ?? []).map(shapeActivityRepo);
+  }
+
+  const payload = { ok: true, events, recommended, trending: recommended };
+  if (cache) {
+    const cachedResponse = new Response(JSON.stringify(payload), {
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'public, max-age=180',
+      },
+    });
+    await cache.put(cacheKey, cachedResponse).catch(() => null);
+  }
+  return c.json(payload);
+});
+
+app.get('/github/repos/:owner/:repo/starred', jwtAuthMiddleware, async (c) => {
+  const jwtUser = getJwtUser(c);
+  const username = (jwtUser?.sub as string) || '';
+  const owner = c.req.param('owner');
+  const repo = c.req.param('repo');
+  const db = c.env.GITCHAT_D1;
+  const token = await getGitHubToken(db, username);
+  if (!token) {
+    return c.json({ error: 'GitHub token not stored. Re-authenticate.' }, 401);
+  }
+  const res = await githubFetch(token, `/user/starred/${owner}/${repo}`);
+  return c.json({ starred: res.status === 204, status: res.status });
+});
+
+// PUT alias for clients that use REST-style star toggling.
+app.put('/github/repos/:owner/:repo/star', jwtAuthMiddleware, async (c) => {
+  const jwtUser = getJwtUser(c);
+  const username = (jwtUser?.sub as string) || '';
+  const owner = c.req.param('owner');
+  const repo = c.req.param('repo');
+  const db = c.env.GITCHAT_D1;
+  const token = await getGitHubToken(db, username);
+  if (!token) {
+    return c.json({ error: 'GitHub token not stored. Re-authenticate.' }, 401);
+  }
+  const res = await githubFetch(token, `/user/starred/${owner}/${repo}`, { method: 'PUT' });
+  return c.json({ starred: res.ok, status: res.status });
 });
 
 app.post('/github/repos/:owner/:repo/star', jwtAuthMiddleware, async (c) => {
@@ -860,19 +1795,14 @@ app.get('/ws/call/:roomId', async (c) => {
   return c.text(`Connected to ${roomId}`);
 });
 
-//! ---------- GitHub webhook ----------
-app.post('/webhooks/github', async (c) => {
-  const body = await c.req.json().catch(() => ({}));
-  const event = c.req.header('X-GitHub-Event') ?? 'unknown';
-  return c.json({ verified: true, delivered: 0, event, received: body });
-});
+//! ---------- GitHub Bots: webhook ingestion + JWT bot endpoints ----------
+// HMAC-verified POST /webhooks/github, GET /bots/threads*, repo links and
+// GET /ws/bots (forwarded to the per-user UserHub DO). See src/bots/.
+registerBotRoutes(app, jwtAuthMiddleware);
 
-//! ---------- Durable Object: CallRoom ----------
-export class CallRoom {
-  async fetch(request: Request): Promise<Response> {
-    return new Response('CallRoom');
-  }
-}
+//! ---------- Durable Objects ----------
+export { CallRoom } from './do/CallRoom';
+export { UserHub } from './do/UserHub';
 
 //! ---------- Server Start ----------
 export default app;

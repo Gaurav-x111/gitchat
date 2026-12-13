@@ -595,8 +595,6 @@ class $OfflineInboxTable extends OfflineInbox
 
 class DbOfflineInbox extends DataClass implements Insertable<DbOfflineInbox> {
   final int id;
-
-  /// Server-issued 32-hex id; unique so redelivery is deduplicated.
   final String serverId;
   final String recipientUsername;
   final String senderUsername;
@@ -1364,6 +1362,36 @@ class $MessagesTable extends Messages
   late final GeneratedColumn<int> createdAt = GeneratedColumn<int>(
       'created_at', aliasedName, false,
       type: DriftSqlType.int, requiredDuringInsert: true);
+  static const VerificationMeta _editedAtMeta =
+      const VerificationMeta('editedAt');
+  @override
+  late final GeneratedColumn<int> editedAt = GeneratedColumn<int>(
+      'edited_at', aliasedName, true,
+      type: DriftSqlType.int, requiredDuringInsert: false);
+  static const VerificationMeta _replyToClientIdMeta =
+      const VerificationMeta('replyToClientId');
+  @override
+  late final GeneratedColumn<String> replyToClientId = GeneratedColumn<String>(
+      'reply_to_client_id', aliasedName, true,
+      type: DriftSqlType.string, requiredDuringInsert: false);
+  static const VerificationMeta _replyToSenderMeta =
+      const VerificationMeta('replyToSender');
+  @override
+  late final GeneratedColumn<String> replyToSender = GeneratedColumn<String>(
+      'reply_to_sender', aliasedName, true,
+      type: DriftSqlType.string, requiredDuringInsert: false);
+  static const VerificationMeta _replyToSnippetMeta =
+      const VerificationMeta('replyToSnippet');
+  @override
+  late final GeneratedColumn<String> replyToSnippet = GeneratedColumn<String>(
+      'reply_to_snippet', aliasedName, true,
+      type: DriftSqlType.string, requiredDuringInsert: false);
+  static const VerificationMeta _senderClientIdMeta =
+      const VerificationMeta('senderClientId');
+  @override
+  late final GeneratedColumn<String> senderClientId = GeneratedColumn<String>(
+      'sender_client_id', aliasedName, true,
+      type: DriftSqlType.string, requiredDuringInsert: false);
   @override
   List<GeneratedColumn> get $columns => [
         id,
@@ -1380,7 +1408,12 @@ class $MessagesTable extends Messages
         localMediaPath,
         irohBlobTicket,
         isSyncedToGitHub,
-        createdAt
+        createdAt,
+        editedAt,
+        replyToClientId,
+        replyToSender,
+        replyToSnippet,
+        senderClientId
       ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -1475,6 +1508,34 @@ class $MessagesTable extends Messages
     } else if (isInserting) {
       context.missing(_createdAtMeta);
     }
+    if (data.containsKey('edited_at')) {
+      context.handle(_editedAtMeta,
+          editedAt.isAcceptableOrUnknown(data['edited_at']!, _editedAtMeta));
+    }
+    if (data.containsKey('reply_to_client_id')) {
+      context.handle(
+          _replyToClientIdMeta,
+          replyToClientId.isAcceptableOrUnknown(
+              data['reply_to_client_id']!, _replyToClientIdMeta));
+    }
+    if (data.containsKey('reply_to_sender')) {
+      context.handle(
+          _replyToSenderMeta,
+          replyToSender.isAcceptableOrUnknown(
+              data['reply_to_sender']!, _replyToSenderMeta));
+    }
+    if (data.containsKey('reply_to_snippet')) {
+      context.handle(
+          _replyToSnippetMeta,
+          replyToSnippet.isAcceptableOrUnknown(
+              data['reply_to_snippet']!, _replyToSnippetMeta));
+    }
+    if (data.containsKey('sender_client_id')) {
+      context.handle(
+          _senderClientIdMeta,
+          senderClientId.isAcceptableOrUnknown(
+              data['sender_client_id']!, _senderClientIdMeta));
+    }
     return context;
   }
 
@@ -1514,6 +1575,16 @@ class $MessagesTable extends Messages
           DriftSqlType.bool, data['${effectivePrefix}is_synced_to_git_hub'])!,
       createdAt: attachedDatabase.typeMapping
           .read(DriftSqlType.int, data['${effectivePrefix}created_at'])!,
+      editedAt: attachedDatabase.typeMapping
+          .read(DriftSqlType.int, data['${effectivePrefix}edited_at']),
+      replyToClientId: attachedDatabase.typeMapping.read(
+          DriftSqlType.string, data['${effectivePrefix}reply_to_client_id']),
+      replyToSender: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}reply_to_sender']),
+      replyToSnippet: attachedDatabase.typeMapping.read(
+          DriftSqlType.string, data['${effectivePrefix}reply_to_snippet']),
+      senderClientId: attachedDatabase.typeMapping.read(
+          DriftSqlType.string, data['${effectivePrefix}sender_client_id']),
     );
   }
 
@@ -1528,13 +1599,9 @@ class DbMessage extends DataClass implements Insertable<DbMessage> {
   final int chatId;
   final String role;
   final String content;
-
-  /// Client-generated id used to dedup optimistic and received messages.
   final String clientMessageId;
   final String? peerUsername;
   final String? groupId;
-
-  /// sending | sent | delivered | failed
   final String deliveryStatus;
   final String? serverMessageId;
   final int attempts;
@@ -1543,6 +1610,11 @@ class DbMessage extends DataClass implements Insertable<DbMessage> {
   final String? irohBlobTicket;
   final bool isSyncedToGitHub;
   final int createdAt;
+  final int? editedAt;
+  final String? replyToClientId;
+  final String? replyToSender;
+  final String? replyToSnippet;
+  final String? senderClientId;
   const DbMessage(
       {required this.id,
       required this.chatId,
@@ -1558,7 +1630,12 @@ class DbMessage extends DataClass implements Insertable<DbMessage> {
       this.localMediaPath,
       this.irohBlobTicket,
       required this.isSyncedToGitHub,
-      required this.createdAt});
+      required this.createdAt,
+      this.editedAt,
+      this.replyToClientId,
+      this.replyToSender,
+      this.replyToSnippet,
+      this.senderClientId});
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
     final map = <String, Expression>{};
@@ -1589,6 +1666,21 @@ class DbMessage extends DataClass implements Insertable<DbMessage> {
     }
     map['is_synced_to_git_hub'] = Variable<bool>(isSyncedToGitHub);
     map['created_at'] = Variable<int>(createdAt);
+    if (!nullToAbsent || editedAt != null) {
+      map['edited_at'] = Variable<int>(editedAt);
+    }
+    if (!nullToAbsent || replyToClientId != null) {
+      map['reply_to_client_id'] = Variable<String>(replyToClientId);
+    }
+    if (!nullToAbsent || replyToSender != null) {
+      map['reply_to_sender'] = Variable<String>(replyToSender);
+    }
+    if (!nullToAbsent || replyToSnippet != null) {
+      map['reply_to_snippet'] = Variable<String>(replyToSnippet);
+    }
+    if (!nullToAbsent || senderClientId != null) {
+      map['sender_client_id'] = Variable<String>(senderClientId);
+    }
     return map;
   }
 
@@ -1621,6 +1713,21 @@ class DbMessage extends DataClass implements Insertable<DbMessage> {
           : Value(irohBlobTicket),
       isSyncedToGitHub: Value(isSyncedToGitHub),
       createdAt: Value(createdAt),
+      editedAt: editedAt == null && nullToAbsent
+          ? const Value.absent()
+          : Value(editedAt),
+      replyToClientId: replyToClientId == null && nullToAbsent
+          ? const Value.absent()
+          : Value(replyToClientId),
+      replyToSender: replyToSender == null && nullToAbsent
+          ? const Value.absent()
+          : Value(replyToSender),
+      replyToSnippet: replyToSnippet == null && nullToAbsent
+          ? const Value.absent()
+          : Value(replyToSnippet),
+      senderClientId: senderClientId == null && nullToAbsent
+          ? const Value.absent()
+          : Value(senderClientId),
     );
   }
 
@@ -1643,6 +1750,11 @@ class DbMessage extends DataClass implements Insertable<DbMessage> {
       irohBlobTicket: serializer.fromJson<String?>(json['irohBlobTicket']),
       isSyncedToGitHub: serializer.fromJson<bool>(json['isSyncedToGitHub']),
       createdAt: serializer.fromJson<int>(json['createdAt']),
+      editedAt: serializer.fromJson<int?>(json['editedAt']),
+      replyToClientId: serializer.fromJson<String?>(json['replyToClientId']),
+      replyToSender: serializer.fromJson<String?>(json['replyToSender']),
+      replyToSnippet: serializer.fromJson<String?>(json['replyToSnippet']),
+      senderClientId: serializer.fromJson<String?>(json['senderClientId']),
     );
   }
   @override
@@ -1664,6 +1776,11 @@ class DbMessage extends DataClass implements Insertable<DbMessage> {
       'irohBlobTicket': serializer.toJson<String?>(irohBlobTicket),
       'isSyncedToGitHub': serializer.toJson<bool>(isSyncedToGitHub),
       'createdAt': serializer.toJson<int>(createdAt),
+      'editedAt': serializer.toJson<int?>(editedAt),
+      'replyToClientId': serializer.toJson<String?>(replyToClientId),
+      'replyToSender': serializer.toJson<String?>(replyToSender),
+      'replyToSnippet': serializer.toJson<String?>(replyToSnippet),
+      'senderClientId': serializer.toJson<String?>(senderClientId),
     };
   }
 
@@ -1682,7 +1799,12 @@ class DbMessage extends DataClass implements Insertable<DbMessage> {
           Value<String?> localMediaPath = const Value.absent(),
           Value<String?> irohBlobTicket = const Value.absent(),
           bool? isSyncedToGitHub,
-          int? createdAt}) =>
+          int? createdAt,
+          Value<int?> editedAt = const Value.absent(),
+          Value<String?> replyToClientId = const Value.absent(),
+          Value<String?> replyToSender = const Value.absent(),
+          Value<String?> replyToSnippet = const Value.absent(),
+          Value<String?> senderClientId = const Value.absent()}) =>
       DbMessage(
         id: id ?? this.id,
         chatId: chatId ?? this.chatId,
@@ -1705,6 +1827,16 @@ class DbMessage extends DataClass implements Insertable<DbMessage> {
             irohBlobTicket.present ? irohBlobTicket.value : this.irohBlobTicket,
         isSyncedToGitHub: isSyncedToGitHub ?? this.isSyncedToGitHub,
         createdAt: createdAt ?? this.createdAt,
+        editedAt: editedAt.present ? editedAt.value : this.editedAt,
+        replyToClientId: replyToClientId.present
+            ? replyToClientId.value
+            : this.replyToClientId,
+        replyToSender:
+            replyToSender.present ? replyToSender.value : this.replyToSender,
+        replyToSnippet:
+            replyToSnippet.present ? replyToSnippet.value : this.replyToSnippet,
+        senderClientId:
+            senderClientId.present ? senderClientId.value : this.senderClientId,
       );
   DbMessage copyWithCompanion(MessagesCompanion data) {
     return DbMessage(
@@ -1739,6 +1871,19 @@ class DbMessage extends DataClass implements Insertable<DbMessage> {
           ? data.isSyncedToGitHub.value
           : this.isSyncedToGitHub,
       createdAt: data.createdAt.present ? data.createdAt.value : this.createdAt,
+      editedAt: data.editedAt.present ? data.editedAt.value : this.editedAt,
+      replyToClientId: data.replyToClientId.present
+          ? data.replyToClientId.value
+          : this.replyToClientId,
+      replyToSender: data.replyToSender.present
+          ? data.replyToSender.value
+          : this.replyToSender,
+      replyToSnippet: data.replyToSnippet.present
+          ? data.replyToSnippet.value
+          : this.replyToSnippet,
+      senderClientId: data.senderClientId.present
+          ? data.senderClientId.value
+          : this.senderClientId,
     );
   }
 
@@ -1759,7 +1904,12 @@ class DbMessage extends DataClass implements Insertable<DbMessage> {
           ..write('localMediaPath: $localMediaPath, ')
           ..write('irohBlobTicket: $irohBlobTicket, ')
           ..write('isSyncedToGitHub: $isSyncedToGitHub, ')
-          ..write('createdAt: $createdAt')
+          ..write('createdAt: $createdAt, ')
+          ..write('editedAt: $editedAt, ')
+          ..write('replyToClientId: $replyToClientId, ')
+          ..write('replyToSender: $replyToSender, ')
+          ..write('replyToSnippet: $replyToSnippet, ')
+          ..write('senderClientId: $senderClientId')
           ..write(')'))
         .toString();
   }
@@ -1780,7 +1930,12 @@ class DbMessage extends DataClass implements Insertable<DbMessage> {
       localMediaPath,
       irohBlobTicket,
       isSyncedToGitHub,
-      createdAt);
+      createdAt,
+      editedAt,
+      replyToClientId,
+      replyToSender,
+      replyToSnippet,
+      senderClientId);
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -1799,7 +1954,12 @@ class DbMessage extends DataClass implements Insertable<DbMessage> {
           other.localMediaPath == this.localMediaPath &&
           other.irohBlobTicket == this.irohBlobTicket &&
           other.isSyncedToGitHub == this.isSyncedToGitHub &&
-          other.createdAt == this.createdAt);
+          other.createdAt == this.createdAt &&
+          other.editedAt == this.editedAt &&
+          other.replyToClientId == this.replyToClientId &&
+          other.replyToSender == this.replyToSender &&
+          other.replyToSnippet == this.replyToSnippet &&
+          other.senderClientId == this.senderClientId);
 }
 
 class MessagesCompanion extends UpdateCompanion<DbMessage> {
@@ -1818,6 +1978,11 @@ class MessagesCompanion extends UpdateCompanion<DbMessage> {
   final Value<String?> irohBlobTicket;
   final Value<bool> isSyncedToGitHub;
   final Value<int> createdAt;
+  final Value<int?> editedAt;
+  final Value<String?> replyToClientId;
+  final Value<String?> replyToSender;
+  final Value<String?> replyToSnippet;
+  final Value<String?> senderClientId;
   const MessagesCompanion({
     this.id = const Value.absent(),
     this.chatId = const Value.absent(),
@@ -1834,6 +1999,11 @@ class MessagesCompanion extends UpdateCompanion<DbMessage> {
     this.irohBlobTicket = const Value.absent(),
     this.isSyncedToGitHub = const Value.absent(),
     this.createdAt = const Value.absent(),
+    this.editedAt = const Value.absent(),
+    this.replyToClientId = const Value.absent(),
+    this.replyToSender = const Value.absent(),
+    this.replyToSnippet = const Value.absent(),
+    this.senderClientId = const Value.absent(),
   });
   MessagesCompanion.insert({
     this.id = const Value.absent(),
@@ -1851,6 +2021,11 @@ class MessagesCompanion extends UpdateCompanion<DbMessage> {
     this.irohBlobTicket = const Value.absent(),
     this.isSyncedToGitHub = const Value.absent(),
     required int createdAt,
+    this.editedAt = const Value.absent(),
+    this.replyToClientId = const Value.absent(),
+    this.replyToSender = const Value.absent(),
+    this.replyToSnippet = const Value.absent(),
+    this.senderClientId = const Value.absent(),
   })  : chatId = Value(chatId),
         role = Value(role),
         content = Value(content),
@@ -1871,6 +2046,11 @@ class MessagesCompanion extends UpdateCompanion<DbMessage> {
     Expression<String>? irohBlobTicket,
     Expression<bool>? isSyncedToGitHub,
     Expression<int>? createdAt,
+    Expression<int>? editedAt,
+    Expression<String>? replyToClientId,
+    Expression<String>? replyToSender,
+    Expression<String>? replyToSnippet,
+    Expression<String>? senderClientId,
   }) {
     return RawValuesInsertable({
       if (id != null) 'id': id,
@@ -1888,6 +2068,11 @@ class MessagesCompanion extends UpdateCompanion<DbMessage> {
       if (irohBlobTicket != null) 'iroh_blob_ticket': irohBlobTicket,
       if (isSyncedToGitHub != null) 'is_synced_to_git_hub': isSyncedToGitHub,
       if (createdAt != null) 'created_at': createdAt,
+      if (editedAt != null) 'edited_at': editedAt,
+      if (replyToClientId != null) 'reply_to_client_id': replyToClientId,
+      if (replyToSender != null) 'reply_to_sender': replyToSender,
+      if (replyToSnippet != null) 'reply_to_snippet': replyToSnippet,
+      if (senderClientId != null) 'sender_client_id': senderClientId,
     });
   }
 
@@ -1906,7 +2091,12 @@ class MessagesCompanion extends UpdateCompanion<DbMessage> {
       Value<String?>? localMediaPath,
       Value<String?>? irohBlobTicket,
       Value<bool>? isSyncedToGitHub,
-      Value<int>? createdAt}) {
+      Value<int>? createdAt,
+      Value<int?>? editedAt,
+      Value<String?>? replyToClientId,
+      Value<String?>? replyToSender,
+      Value<String?>? replyToSnippet,
+      Value<String?>? senderClientId}) {
     return MessagesCompanion(
       id: id ?? this.id,
       chatId: chatId ?? this.chatId,
@@ -1923,6 +2113,11 @@ class MessagesCompanion extends UpdateCompanion<DbMessage> {
       irohBlobTicket: irohBlobTicket ?? this.irohBlobTicket,
       isSyncedToGitHub: isSyncedToGitHub ?? this.isSyncedToGitHub,
       createdAt: createdAt ?? this.createdAt,
+      editedAt: editedAt ?? this.editedAt,
+      replyToClientId: replyToClientId ?? this.replyToClientId,
+      replyToSender: replyToSender ?? this.replyToSender,
+      replyToSnippet: replyToSnippet ?? this.replyToSnippet,
+      senderClientId: senderClientId ?? this.senderClientId,
     );
   }
 
@@ -1974,6 +2169,21 @@ class MessagesCompanion extends UpdateCompanion<DbMessage> {
     if (createdAt.present) {
       map['created_at'] = Variable<int>(createdAt.value);
     }
+    if (editedAt.present) {
+      map['edited_at'] = Variable<int>(editedAt.value);
+    }
+    if (replyToClientId.present) {
+      map['reply_to_client_id'] = Variable<String>(replyToClientId.value);
+    }
+    if (replyToSender.present) {
+      map['reply_to_sender'] = Variable<String>(replyToSender.value);
+    }
+    if (replyToSnippet.present) {
+      map['reply_to_snippet'] = Variable<String>(replyToSnippet.value);
+    }
+    if (senderClientId.present) {
+      map['sender_client_id'] = Variable<String>(senderClientId.value);
+    }
     return map;
   }
 
@@ -1994,7 +2204,12 @@ class MessagesCompanion extends UpdateCompanion<DbMessage> {
           ..write('localMediaPath: $localMediaPath, ')
           ..write('irohBlobTicket: $irohBlobTicket, ')
           ..write('isSyncedToGitHub: $isSyncedToGitHub, ')
-          ..write('createdAt: $createdAt')
+          ..write('createdAt: $createdAt, ')
+          ..write('editedAt: $editedAt, ')
+          ..write('replyToClientId: $replyToClientId, ')
+          ..write('replyToSender: $replyToSender, ')
+          ..write('replyToSnippet: $replyToSnippet, ')
+          ..write('senderClientId: $senderClientId')
           ..write(')'))
         .toString();
   }
@@ -4150,6 +4365,1532 @@ class PendingMediaQueueCompanion extends UpdateCompanion<DbPendingMedia> {
   }
 }
 
+class $BotsTable extends Bots with TableInfo<$BotsTable, DbBot> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $BotsTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _loginMeta = const VerificationMeta('login');
+  @override
+  late final GeneratedColumn<String> login = GeneratedColumn<String>(
+      'login', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _displayNameMeta =
+      const VerificationMeta('displayName');
+  @override
+  late final GeneratedColumn<String> displayName = GeneratedColumn<String>(
+      'display_name', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _avatarUrlMeta =
+      const VerificationMeta('avatarUrl');
+  @override
+  late final GeneratedColumn<String> avatarUrl = GeneratedColumn<String>(
+      'avatar_url', aliasedName, true,
+      type: DriftSqlType.string, requiredDuringInsert: false);
+  static const VerificationMeta _supportedCommandsJsonMeta =
+      const VerificationMeta('supportedCommandsJson');
+  @override
+  late final GeneratedColumn<String> supportedCommandsJson =
+      GeneratedColumn<String>('supported_commands_json', aliasedName, false,
+          type: DriftSqlType.string,
+          requiredDuringInsert: false,
+          defaultValue: const Constant('[]'));
+  static const VerificationMeta _createdAtMeta =
+      const VerificationMeta('createdAt');
+  @override
+  late final GeneratedColumn<int> createdAt = GeneratedColumn<int>(
+      'created_at', aliasedName, false,
+      type: DriftSqlType.int, requiredDuringInsert: true);
+  @override
+  List<GeneratedColumn> get $columns =>
+      [login, displayName, avatarUrl, supportedCommandsJson, createdAt];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'bots';
+  @override
+  VerificationContext validateIntegrity(Insertable<DbBot> instance,
+      {bool isInserting = false}) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('login')) {
+      context.handle(
+          _loginMeta, login.isAcceptableOrUnknown(data['login']!, _loginMeta));
+    } else if (isInserting) {
+      context.missing(_loginMeta);
+    }
+    if (data.containsKey('display_name')) {
+      context.handle(
+          _displayNameMeta,
+          displayName.isAcceptableOrUnknown(
+              data['display_name']!, _displayNameMeta));
+    } else if (isInserting) {
+      context.missing(_displayNameMeta);
+    }
+    if (data.containsKey('avatar_url')) {
+      context.handle(_avatarUrlMeta,
+          avatarUrl.isAcceptableOrUnknown(data['avatar_url']!, _avatarUrlMeta));
+    }
+    if (data.containsKey('supported_commands_json')) {
+      context.handle(
+          _supportedCommandsJsonMeta,
+          supportedCommandsJson.isAcceptableOrUnknown(
+              data['supported_commands_json']!, _supportedCommandsJsonMeta));
+    }
+    if (data.containsKey('created_at')) {
+      context.handle(_createdAtMeta,
+          createdAt.isAcceptableOrUnknown(data['created_at']!, _createdAtMeta));
+    } else if (isInserting) {
+      context.missing(_createdAtMeta);
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {login};
+  @override
+  DbBot map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return DbBot(
+      login: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}login'])!,
+      displayName: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}display_name'])!,
+      avatarUrl: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}avatar_url']),
+      supportedCommandsJson: attachedDatabase.typeMapping.read(
+          DriftSqlType.string,
+          data['${effectivePrefix}supported_commands_json'])!,
+      createdAt: attachedDatabase.typeMapping
+          .read(DriftSqlType.int, data['${effectivePrefix}created_at'])!,
+    );
+  }
+
+  @override
+  $BotsTable createAlias(String alias) {
+    return $BotsTable(attachedDatabase, alias);
+  }
+}
+
+class DbBot extends DataClass implements Insertable<DbBot> {
+  final String login;
+  final String displayName;
+  final String? avatarUrl;
+  final String supportedCommandsJson;
+  final int createdAt;
+  const DbBot(
+      {required this.login,
+      required this.displayName,
+      this.avatarUrl,
+      required this.supportedCommandsJson,
+      required this.createdAt});
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['login'] = Variable<String>(login);
+    map['display_name'] = Variable<String>(displayName);
+    if (!nullToAbsent || avatarUrl != null) {
+      map['avatar_url'] = Variable<String>(avatarUrl);
+    }
+    map['supported_commands_json'] = Variable<String>(supportedCommandsJson);
+    map['created_at'] = Variable<int>(createdAt);
+    return map;
+  }
+
+  BotsCompanion toCompanion(bool nullToAbsent) {
+    return BotsCompanion(
+      login: Value(login),
+      displayName: Value(displayName),
+      avatarUrl: avatarUrl == null && nullToAbsent
+          ? const Value.absent()
+          : Value(avatarUrl),
+      supportedCommandsJson: Value(supportedCommandsJson),
+      createdAt: Value(createdAt),
+    );
+  }
+
+  factory DbBot.fromJson(Map<String, dynamic> json,
+      {ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return DbBot(
+      login: serializer.fromJson<String>(json['login']),
+      displayName: serializer.fromJson<String>(json['displayName']),
+      avatarUrl: serializer.fromJson<String?>(json['avatarUrl']),
+      supportedCommandsJson:
+          serializer.fromJson<String>(json['supportedCommandsJson']),
+      createdAt: serializer.fromJson<int>(json['createdAt']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'login': serializer.toJson<String>(login),
+      'displayName': serializer.toJson<String>(displayName),
+      'avatarUrl': serializer.toJson<String?>(avatarUrl),
+      'supportedCommandsJson': serializer.toJson<String>(supportedCommandsJson),
+      'createdAt': serializer.toJson<int>(createdAt),
+    };
+  }
+
+  DbBot copyWith(
+          {String? login,
+          String? displayName,
+          Value<String?> avatarUrl = const Value.absent(),
+          String? supportedCommandsJson,
+          int? createdAt}) =>
+      DbBot(
+        login: login ?? this.login,
+        displayName: displayName ?? this.displayName,
+        avatarUrl: avatarUrl.present ? avatarUrl.value : this.avatarUrl,
+        supportedCommandsJson:
+            supportedCommandsJson ?? this.supportedCommandsJson,
+        createdAt: createdAt ?? this.createdAt,
+      );
+  DbBot copyWithCompanion(BotsCompanion data) {
+    return DbBot(
+      login: data.login.present ? data.login.value : this.login,
+      displayName:
+          data.displayName.present ? data.displayName.value : this.displayName,
+      avatarUrl: data.avatarUrl.present ? data.avatarUrl.value : this.avatarUrl,
+      supportedCommandsJson: data.supportedCommandsJson.present
+          ? data.supportedCommandsJson.value
+          : this.supportedCommandsJson,
+      createdAt: data.createdAt.present ? data.createdAt.value : this.createdAt,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('DbBot(')
+          ..write('login: $login, ')
+          ..write('displayName: $displayName, ')
+          ..write('avatarUrl: $avatarUrl, ')
+          ..write('supportedCommandsJson: $supportedCommandsJson, ')
+          ..write('createdAt: $createdAt')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(
+      login, displayName, avatarUrl, supportedCommandsJson, createdAt);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is DbBot &&
+          other.login == this.login &&
+          other.displayName == this.displayName &&
+          other.avatarUrl == this.avatarUrl &&
+          other.supportedCommandsJson == this.supportedCommandsJson &&
+          other.createdAt == this.createdAt);
+}
+
+class BotsCompanion extends UpdateCompanion<DbBot> {
+  final Value<String> login;
+  final Value<String> displayName;
+  final Value<String?> avatarUrl;
+  final Value<String> supportedCommandsJson;
+  final Value<int> createdAt;
+  final Value<int> rowid;
+  const BotsCompanion({
+    this.login = const Value.absent(),
+    this.displayName = const Value.absent(),
+    this.avatarUrl = const Value.absent(),
+    this.supportedCommandsJson = const Value.absent(),
+    this.createdAt = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  BotsCompanion.insert({
+    required String login,
+    required String displayName,
+    this.avatarUrl = const Value.absent(),
+    this.supportedCommandsJson = const Value.absent(),
+    required int createdAt,
+    this.rowid = const Value.absent(),
+  })  : login = Value(login),
+        displayName = Value(displayName),
+        createdAt = Value(createdAt);
+  static Insertable<DbBot> custom({
+    Expression<String>? login,
+    Expression<String>? displayName,
+    Expression<String>? avatarUrl,
+    Expression<String>? supportedCommandsJson,
+    Expression<int>? createdAt,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (login != null) 'login': login,
+      if (displayName != null) 'display_name': displayName,
+      if (avatarUrl != null) 'avatar_url': avatarUrl,
+      if (supportedCommandsJson != null)
+        'supported_commands_json': supportedCommandsJson,
+      if (createdAt != null) 'created_at': createdAt,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  BotsCompanion copyWith(
+      {Value<String>? login,
+      Value<String>? displayName,
+      Value<String?>? avatarUrl,
+      Value<String>? supportedCommandsJson,
+      Value<int>? createdAt,
+      Value<int>? rowid}) {
+    return BotsCompanion(
+      login: login ?? this.login,
+      displayName: displayName ?? this.displayName,
+      avatarUrl: avatarUrl ?? this.avatarUrl,
+      supportedCommandsJson:
+          supportedCommandsJson ?? this.supportedCommandsJson,
+      createdAt: createdAt ?? this.createdAt,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (login.present) {
+      map['login'] = Variable<String>(login.value);
+    }
+    if (displayName.present) {
+      map['display_name'] = Variable<String>(displayName.value);
+    }
+    if (avatarUrl.present) {
+      map['avatar_url'] = Variable<String>(avatarUrl.value);
+    }
+    if (supportedCommandsJson.present) {
+      map['supported_commands_json'] =
+          Variable<String>(supportedCommandsJson.value);
+    }
+    if (createdAt.present) {
+      map['created_at'] = Variable<int>(createdAt.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('BotsCompanion(')
+          ..write('login: $login, ')
+          ..write('displayName: $displayName, ')
+          ..write('avatarUrl: $avatarUrl, ')
+          ..write('supportedCommandsJson: $supportedCommandsJson, ')
+          ..write('createdAt: $createdAt, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
+class $BotThreadsTable extends BotThreads
+    with TableInfo<$BotThreadsTable, DbBotThread> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $BotThreadsTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _idMeta = const VerificationMeta('id');
+  @override
+  late final GeneratedColumn<String> id = GeneratedColumn<String>(
+      'id', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _usernameMeta =
+      const VerificationMeta('username');
+  @override
+  late final GeneratedColumn<String> username = GeneratedColumn<String>(
+      'username', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _repoIdMeta = const VerificationMeta('repoId');
+  @override
+  late final GeneratedColumn<int> repoId = GeneratedColumn<int>(
+      'repo_id', aliasedName, false,
+      type: DriftSqlType.int, requiredDuringInsert: true);
+  static const VerificationMeta _repoFullNameMeta =
+      const VerificationMeta('repoFullName');
+  @override
+  late final GeneratedColumn<String> repoFullName = GeneratedColumn<String>(
+      'repo_full_name', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _botLoginMeta =
+      const VerificationMeta('botLogin');
+  @override
+  late final GeneratedColumn<String> botLogin = GeneratedColumn<String>(
+      'bot_login', aliasedName, false,
+      type: DriftSqlType.string,
+      requiredDuringInsert: true,
+      defaultConstraints:
+          GeneratedColumn.constraintIsAlways('REFERENCES bots (login)'));
+  static const VerificationMeta _isMutedMeta =
+      const VerificationMeta('isMuted');
+  @override
+  late final GeneratedColumn<bool> isMuted = GeneratedColumn<bool>(
+      'is_muted', aliasedName, false,
+      type: DriftSqlType.bool,
+      requiredDuringInsert: false,
+      defaultConstraints:
+          GeneratedColumn.constraintIsAlways('CHECK ("is_muted" IN (0, 1))'),
+      defaultValue: const Constant(false));
+  static const VerificationMeta _unreadCountMeta =
+      const VerificationMeta('unreadCount');
+  @override
+  late final GeneratedColumn<int> unreadCount = GeneratedColumn<int>(
+      'unread_count', aliasedName, false,
+      type: DriftSqlType.int,
+      requiredDuringInsert: false,
+      defaultValue: const Constant(0));
+  static const VerificationMeta _lastReadAtMeta =
+      const VerificationMeta('lastReadAt');
+  @override
+  late final GeneratedColumn<int> lastReadAt = GeneratedColumn<int>(
+      'last_read_at', aliasedName, true,
+      type: DriftSqlType.int, requiredDuringInsert: false);
+  static const VerificationMeta _lastMessageAtMeta =
+      const VerificationMeta('lastMessageAt');
+  @override
+  late final GeneratedColumn<int> lastMessageAt = GeneratedColumn<int>(
+      'last_message_at', aliasedName, true,
+      type: DriftSqlType.int, requiredDuringInsert: false);
+  static const VerificationMeta _createdAtMeta =
+      const VerificationMeta('createdAt');
+  @override
+  late final GeneratedColumn<int> createdAt = GeneratedColumn<int>(
+      'created_at', aliasedName, false,
+      type: DriftSqlType.int, requiredDuringInsert: true);
+  @override
+  List<GeneratedColumn> get $columns => [
+        id,
+        username,
+        repoId,
+        repoFullName,
+        botLogin,
+        isMuted,
+        unreadCount,
+        lastReadAt,
+        lastMessageAt,
+        createdAt
+      ];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'bot_threads';
+  @override
+  VerificationContext validateIntegrity(Insertable<DbBotThread> instance,
+      {bool isInserting = false}) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('id')) {
+      context.handle(_idMeta, id.isAcceptableOrUnknown(data['id']!, _idMeta));
+    } else if (isInserting) {
+      context.missing(_idMeta);
+    }
+    if (data.containsKey('username')) {
+      context.handle(_usernameMeta,
+          username.isAcceptableOrUnknown(data['username']!, _usernameMeta));
+    } else if (isInserting) {
+      context.missing(_usernameMeta);
+    }
+    if (data.containsKey('repo_id')) {
+      context.handle(_repoIdMeta,
+          repoId.isAcceptableOrUnknown(data['repo_id']!, _repoIdMeta));
+    } else if (isInserting) {
+      context.missing(_repoIdMeta);
+    }
+    if (data.containsKey('repo_full_name')) {
+      context.handle(
+          _repoFullNameMeta,
+          repoFullName.isAcceptableOrUnknown(
+              data['repo_full_name']!, _repoFullNameMeta));
+    } else if (isInserting) {
+      context.missing(_repoFullNameMeta);
+    }
+    if (data.containsKey('bot_login')) {
+      context.handle(_botLoginMeta,
+          botLogin.isAcceptableOrUnknown(data['bot_login']!, _botLoginMeta));
+    } else if (isInserting) {
+      context.missing(_botLoginMeta);
+    }
+    if (data.containsKey('is_muted')) {
+      context.handle(_isMutedMeta,
+          isMuted.isAcceptableOrUnknown(data['is_muted']!, _isMutedMeta));
+    }
+    if (data.containsKey('unread_count')) {
+      context.handle(
+          _unreadCountMeta,
+          unreadCount.isAcceptableOrUnknown(
+              data['unread_count']!, _unreadCountMeta));
+    }
+    if (data.containsKey('last_read_at')) {
+      context.handle(
+          _lastReadAtMeta,
+          lastReadAt.isAcceptableOrUnknown(
+              data['last_read_at']!, _lastReadAtMeta));
+    }
+    if (data.containsKey('last_message_at')) {
+      context.handle(
+          _lastMessageAtMeta,
+          lastMessageAt.isAcceptableOrUnknown(
+              data['last_message_at']!, _lastMessageAtMeta));
+    }
+    if (data.containsKey('created_at')) {
+      context.handle(_createdAtMeta,
+          createdAt.isAcceptableOrUnknown(data['created_at']!, _createdAtMeta));
+    } else if (isInserting) {
+      context.missing(_createdAtMeta);
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {id};
+  @override
+  DbBotThread map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return DbBotThread(
+      id: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}id'])!,
+      username: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}username'])!,
+      repoId: attachedDatabase.typeMapping
+          .read(DriftSqlType.int, data['${effectivePrefix}repo_id'])!,
+      repoFullName: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}repo_full_name'])!,
+      botLogin: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}bot_login'])!,
+      isMuted: attachedDatabase.typeMapping
+          .read(DriftSqlType.bool, data['${effectivePrefix}is_muted'])!,
+      unreadCount: attachedDatabase.typeMapping
+          .read(DriftSqlType.int, data['${effectivePrefix}unread_count'])!,
+      lastReadAt: attachedDatabase.typeMapping
+          .read(DriftSqlType.int, data['${effectivePrefix}last_read_at']),
+      lastMessageAt: attachedDatabase.typeMapping
+          .read(DriftSqlType.int, data['${effectivePrefix}last_message_at']),
+      createdAt: attachedDatabase.typeMapping
+          .read(DriftSqlType.int, data['${effectivePrefix}created_at'])!,
+    );
+  }
+
+  @override
+  $BotThreadsTable createAlias(String alias) {
+    return $BotThreadsTable(attachedDatabase, alias);
+  }
+}
+
+class DbBotThread extends DataClass implements Insertable<DbBotThread> {
+  final String id;
+  final String username;
+  final int repoId;
+  final String repoFullName;
+  final String botLogin;
+  final bool isMuted;
+  final int unreadCount;
+  final int? lastReadAt;
+  final int? lastMessageAt;
+  final int createdAt;
+  const DbBotThread(
+      {required this.id,
+      required this.username,
+      required this.repoId,
+      required this.repoFullName,
+      required this.botLogin,
+      required this.isMuted,
+      required this.unreadCount,
+      this.lastReadAt,
+      this.lastMessageAt,
+      required this.createdAt});
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['id'] = Variable<String>(id);
+    map['username'] = Variable<String>(username);
+    map['repo_id'] = Variable<int>(repoId);
+    map['repo_full_name'] = Variable<String>(repoFullName);
+    map['bot_login'] = Variable<String>(botLogin);
+    map['is_muted'] = Variable<bool>(isMuted);
+    map['unread_count'] = Variable<int>(unreadCount);
+    if (!nullToAbsent || lastReadAt != null) {
+      map['last_read_at'] = Variable<int>(lastReadAt);
+    }
+    if (!nullToAbsent || lastMessageAt != null) {
+      map['last_message_at'] = Variable<int>(lastMessageAt);
+    }
+    map['created_at'] = Variable<int>(createdAt);
+    return map;
+  }
+
+  BotThreadsCompanion toCompanion(bool nullToAbsent) {
+    return BotThreadsCompanion(
+      id: Value(id),
+      username: Value(username),
+      repoId: Value(repoId),
+      repoFullName: Value(repoFullName),
+      botLogin: Value(botLogin),
+      isMuted: Value(isMuted),
+      unreadCount: Value(unreadCount),
+      lastReadAt: lastReadAt == null && nullToAbsent
+          ? const Value.absent()
+          : Value(lastReadAt),
+      lastMessageAt: lastMessageAt == null && nullToAbsent
+          ? const Value.absent()
+          : Value(lastMessageAt),
+      createdAt: Value(createdAt),
+    );
+  }
+
+  factory DbBotThread.fromJson(Map<String, dynamic> json,
+      {ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return DbBotThread(
+      id: serializer.fromJson<String>(json['id']),
+      username: serializer.fromJson<String>(json['username']),
+      repoId: serializer.fromJson<int>(json['repoId']),
+      repoFullName: serializer.fromJson<String>(json['repoFullName']),
+      botLogin: serializer.fromJson<String>(json['botLogin']),
+      isMuted: serializer.fromJson<bool>(json['isMuted']),
+      unreadCount: serializer.fromJson<int>(json['unreadCount']),
+      lastReadAt: serializer.fromJson<int?>(json['lastReadAt']),
+      lastMessageAt: serializer.fromJson<int?>(json['lastMessageAt']),
+      createdAt: serializer.fromJson<int>(json['createdAt']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'id': serializer.toJson<String>(id),
+      'username': serializer.toJson<String>(username),
+      'repoId': serializer.toJson<int>(repoId),
+      'repoFullName': serializer.toJson<String>(repoFullName),
+      'botLogin': serializer.toJson<String>(botLogin),
+      'isMuted': serializer.toJson<bool>(isMuted),
+      'unreadCount': serializer.toJson<int>(unreadCount),
+      'lastReadAt': serializer.toJson<int?>(lastReadAt),
+      'lastMessageAt': serializer.toJson<int?>(lastMessageAt),
+      'createdAt': serializer.toJson<int>(createdAt),
+    };
+  }
+
+  DbBotThread copyWith(
+          {String? id,
+          String? username,
+          int? repoId,
+          String? repoFullName,
+          String? botLogin,
+          bool? isMuted,
+          int? unreadCount,
+          Value<int?> lastReadAt = const Value.absent(),
+          Value<int?> lastMessageAt = const Value.absent(),
+          int? createdAt}) =>
+      DbBotThread(
+        id: id ?? this.id,
+        username: username ?? this.username,
+        repoId: repoId ?? this.repoId,
+        repoFullName: repoFullName ?? this.repoFullName,
+        botLogin: botLogin ?? this.botLogin,
+        isMuted: isMuted ?? this.isMuted,
+        unreadCount: unreadCount ?? this.unreadCount,
+        lastReadAt: lastReadAt.present ? lastReadAt.value : this.lastReadAt,
+        lastMessageAt:
+            lastMessageAt.present ? lastMessageAt.value : this.lastMessageAt,
+        createdAt: createdAt ?? this.createdAt,
+      );
+  DbBotThread copyWithCompanion(BotThreadsCompanion data) {
+    return DbBotThread(
+      id: data.id.present ? data.id.value : this.id,
+      username: data.username.present ? data.username.value : this.username,
+      repoId: data.repoId.present ? data.repoId.value : this.repoId,
+      repoFullName: data.repoFullName.present
+          ? data.repoFullName.value
+          : this.repoFullName,
+      botLogin: data.botLogin.present ? data.botLogin.value : this.botLogin,
+      isMuted: data.isMuted.present ? data.isMuted.value : this.isMuted,
+      unreadCount:
+          data.unreadCount.present ? data.unreadCount.value : this.unreadCount,
+      lastReadAt:
+          data.lastReadAt.present ? data.lastReadAt.value : this.lastReadAt,
+      lastMessageAt: data.lastMessageAt.present
+          ? data.lastMessageAt.value
+          : this.lastMessageAt,
+      createdAt: data.createdAt.present ? data.createdAt.value : this.createdAt,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('DbBotThread(')
+          ..write('id: $id, ')
+          ..write('username: $username, ')
+          ..write('repoId: $repoId, ')
+          ..write('repoFullName: $repoFullName, ')
+          ..write('botLogin: $botLogin, ')
+          ..write('isMuted: $isMuted, ')
+          ..write('unreadCount: $unreadCount, ')
+          ..write('lastReadAt: $lastReadAt, ')
+          ..write('lastMessageAt: $lastMessageAt, ')
+          ..write('createdAt: $createdAt')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(id, username, repoId, repoFullName, botLogin,
+      isMuted, unreadCount, lastReadAt, lastMessageAt, createdAt);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is DbBotThread &&
+          other.id == this.id &&
+          other.username == this.username &&
+          other.repoId == this.repoId &&
+          other.repoFullName == this.repoFullName &&
+          other.botLogin == this.botLogin &&
+          other.isMuted == this.isMuted &&
+          other.unreadCount == this.unreadCount &&
+          other.lastReadAt == this.lastReadAt &&
+          other.lastMessageAt == this.lastMessageAt &&
+          other.createdAt == this.createdAt);
+}
+
+class BotThreadsCompanion extends UpdateCompanion<DbBotThread> {
+  final Value<String> id;
+  final Value<String> username;
+  final Value<int> repoId;
+  final Value<String> repoFullName;
+  final Value<String> botLogin;
+  final Value<bool> isMuted;
+  final Value<int> unreadCount;
+  final Value<int?> lastReadAt;
+  final Value<int?> lastMessageAt;
+  final Value<int> createdAt;
+  final Value<int> rowid;
+  const BotThreadsCompanion({
+    this.id = const Value.absent(),
+    this.username = const Value.absent(),
+    this.repoId = const Value.absent(),
+    this.repoFullName = const Value.absent(),
+    this.botLogin = const Value.absent(),
+    this.isMuted = const Value.absent(),
+    this.unreadCount = const Value.absent(),
+    this.lastReadAt = const Value.absent(),
+    this.lastMessageAt = const Value.absent(),
+    this.createdAt = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  BotThreadsCompanion.insert({
+    required String id,
+    required String username,
+    required int repoId,
+    required String repoFullName,
+    required String botLogin,
+    this.isMuted = const Value.absent(),
+    this.unreadCount = const Value.absent(),
+    this.lastReadAt = const Value.absent(),
+    this.lastMessageAt = const Value.absent(),
+    required int createdAt,
+    this.rowid = const Value.absent(),
+  })  : id = Value(id),
+        username = Value(username),
+        repoId = Value(repoId),
+        repoFullName = Value(repoFullName),
+        botLogin = Value(botLogin),
+        createdAt = Value(createdAt);
+  static Insertable<DbBotThread> custom({
+    Expression<String>? id,
+    Expression<String>? username,
+    Expression<int>? repoId,
+    Expression<String>? repoFullName,
+    Expression<String>? botLogin,
+    Expression<bool>? isMuted,
+    Expression<int>? unreadCount,
+    Expression<int>? lastReadAt,
+    Expression<int>? lastMessageAt,
+    Expression<int>? createdAt,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (id != null) 'id': id,
+      if (username != null) 'username': username,
+      if (repoId != null) 'repo_id': repoId,
+      if (repoFullName != null) 'repo_full_name': repoFullName,
+      if (botLogin != null) 'bot_login': botLogin,
+      if (isMuted != null) 'is_muted': isMuted,
+      if (unreadCount != null) 'unread_count': unreadCount,
+      if (lastReadAt != null) 'last_read_at': lastReadAt,
+      if (lastMessageAt != null) 'last_message_at': lastMessageAt,
+      if (createdAt != null) 'created_at': createdAt,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  BotThreadsCompanion copyWith(
+      {Value<String>? id,
+      Value<String>? username,
+      Value<int>? repoId,
+      Value<String>? repoFullName,
+      Value<String>? botLogin,
+      Value<bool>? isMuted,
+      Value<int>? unreadCount,
+      Value<int?>? lastReadAt,
+      Value<int?>? lastMessageAt,
+      Value<int>? createdAt,
+      Value<int>? rowid}) {
+    return BotThreadsCompanion(
+      id: id ?? this.id,
+      username: username ?? this.username,
+      repoId: repoId ?? this.repoId,
+      repoFullName: repoFullName ?? this.repoFullName,
+      botLogin: botLogin ?? this.botLogin,
+      isMuted: isMuted ?? this.isMuted,
+      unreadCount: unreadCount ?? this.unreadCount,
+      lastReadAt: lastReadAt ?? this.lastReadAt,
+      lastMessageAt: lastMessageAt ?? this.lastMessageAt,
+      createdAt: createdAt ?? this.createdAt,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (id.present) {
+      map['id'] = Variable<String>(id.value);
+    }
+    if (username.present) {
+      map['username'] = Variable<String>(username.value);
+    }
+    if (repoId.present) {
+      map['repo_id'] = Variable<int>(repoId.value);
+    }
+    if (repoFullName.present) {
+      map['repo_full_name'] = Variable<String>(repoFullName.value);
+    }
+    if (botLogin.present) {
+      map['bot_login'] = Variable<String>(botLogin.value);
+    }
+    if (isMuted.present) {
+      map['is_muted'] = Variable<bool>(isMuted.value);
+    }
+    if (unreadCount.present) {
+      map['unread_count'] = Variable<int>(unreadCount.value);
+    }
+    if (lastReadAt.present) {
+      map['last_read_at'] = Variable<int>(lastReadAt.value);
+    }
+    if (lastMessageAt.present) {
+      map['last_message_at'] = Variable<int>(lastMessageAt.value);
+    }
+    if (createdAt.present) {
+      map['created_at'] = Variable<int>(createdAt.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('BotThreadsCompanion(')
+          ..write('id: $id, ')
+          ..write('username: $username, ')
+          ..write('repoId: $repoId, ')
+          ..write('repoFullName: $repoFullName, ')
+          ..write('botLogin: $botLogin, ')
+          ..write('isMuted: $isMuted, ')
+          ..write('unreadCount: $unreadCount, ')
+          ..write('lastReadAt: $lastReadAt, ')
+          ..write('lastMessageAt: $lastMessageAt, ')
+          ..write('createdAt: $createdAt, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
+class $BotMessagesTable extends BotMessages
+    with TableInfo<$BotMessagesTable, DbBotMessage> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $BotMessagesTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _idMeta = const VerificationMeta('id');
+  @override
+  late final GeneratedColumn<String> id = GeneratedColumn<String>(
+      'id', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _threadIdMeta =
+      const VerificationMeta('threadId');
+  @override
+  late final GeneratedColumn<String> threadId = GeneratedColumn<String>(
+      'thread_id', aliasedName, false,
+      type: DriftSqlType.string,
+      requiredDuringInsert: true,
+      defaultConstraints:
+          GeneratedColumn.constraintIsAlways('REFERENCES bot_threads (id)'));
+  static const VerificationMeta _botLoginMeta =
+      const VerificationMeta('botLogin');
+  @override
+  late final GeneratedColumn<String> botLogin = GeneratedColumn<String>(
+      'bot_login', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _repoFullNameMeta =
+      const VerificationMeta('repoFullName');
+  @override
+  late final GeneratedColumn<String> repoFullName = GeneratedColumn<String>(
+      'repo_full_name', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _kindMeta = const VerificationMeta('kind');
+  @override
+  late final GeneratedColumn<String> kind = GeneratedColumn<String>(
+      'kind', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _titleMeta = const VerificationMeta('title');
+  @override
+  late final GeneratedColumn<String> title = GeneratedColumn<String>(
+      'title', aliasedName, true,
+      type: DriftSqlType.string, requiredDuringInsert: false);
+  static const VerificationMeta _urlMeta = const VerificationMeta('url');
+  @override
+  late final GeneratedColumn<String> url = GeneratedColumn<String>(
+      'url', aliasedName, true,
+      type: DriftSqlType.string, requiredDuringInsert: false);
+  static const VerificationMeta _numberMeta = const VerificationMeta('number');
+  @override
+  late final GeneratedColumn<int> number = GeneratedColumn<int>(
+      'number', aliasedName, true,
+      type: DriftSqlType.int, requiredDuringInsert: false);
+  static const VerificationMeta _stateMeta = const VerificationMeta('state');
+  @override
+  late final GeneratedColumn<String> state = GeneratedColumn<String>(
+      'state', aliasedName, true,
+      type: DriftSqlType.string, requiredDuringInsert: false);
+  static const VerificationMeta _bodyMdMeta = const VerificationMeta('bodyMd');
+  @override
+  late final GeneratedColumn<String> bodyMd = GeneratedColumn<String>(
+      'body_md', aliasedName, true,
+      type: DriftSqlType.string, requiredDuringInsert: false);
+  static const VerificationMeta _metaJsonMeta =
+      const VerificationMeta('metaJson');
+  @override
+  late final GeneratedColumn<String> metaJson = GeneratedColumn<String>(
+      'meta_json', aliasedName, true,
+      type: DriftSqlType.string, requiredDuringInsert: false);
+  static const VerificationMeta _actionsJsonMeta =
+      const VerificationMeta('actionsJson');
+  @override
+  late final GeneratedColumn<String> actionsJson = GeneratedColumn<String>(
+      'actions_json', aliasedName, false,
+      type: DriftSqlType.string,
+      requiredDuringInsert: false,
+      defaultValue: const Constant('[]'));
+  static const VerificationMeta _githubEventIdMeta =
+      const VerificationMeta('githubEventId');
+  @override
+  late final GeneratedColumn<String> githubEventId = GeneratedColumn<String>(
+      'github_event_id', aliasedName, true,
+      type: DriftSqlType.string, requiredDuringInsert: false);
+  static const VerificationMeta _createdAtMeta =
+      const VerificationMeta('createdAt');
+  @override
+  late final GeneratedColumn<int> createdAt = GeneratedColumn<int>(
+      'created_at', aliasedName, false,
+      type: DriftSqlType.int, requiredDuringInsert: true);
+  @override
+  List<GeneratedColumn> get $columns => [
+        id,
+        threadId,
+        botLogin,
+        repoFullName,
+        kind,
+        title,
+        url,
+        number,
+        state,
+        bodyMd,
+        metaJson,
+        actionsJson,
+        githubEventId,
+        createdAt
+      ];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'bot_messages';
+  @override
+  VerificationContext validateIntegrity(Insertable<DbBotMessage> instance,
+      {bool isInserting = false}) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('id')) {
+      context.handle(_idMeta, id.isAcceptableOrUnknown(data['id']!, _idMeta));
+    } else if (isInserting) {
+      context.missing(_idMeta);
+    }
+    if (data.containsKey('thread_id')) {
+      context.handle(_threadIdMeta,
+          threadId.isAcceptableOrUnknown(data['thread_id']!, _threadIdMeta));
+    } else if (isInserting) {
+      context.missing(_threadIdMeta);
+    }
+    if (data.containsKey('bot_login')) {
+      context.handle(_botLoginMeta,
+          botLogin.isAcceptableOrUnknown(data['bot_login']!, _botLoginMeta));
+    } else if (isInserting) {
+      context.missing(_botLoginMeta);
+    }
+    if (data.containsKey('repo_full_name')) {
+      context.handle(
+          _repoFullNameMeta,
+          repoFullName.isAcceptableOrUnknown(
+              data['repo_full_name']!, _repoFullNameMeta));
+    } else if (isInserting) {
+      context.missing(_repoFullNameMeta);
+    }
+    if (data.containsKey('kind')) {
+      context.handle(
+          _kindMeta, kind.isAcceptableOrUnknown(data['kind']!, _kindMeta));
+    } else if (isInserting) {
+      context.missing(_kindMeta);
+    }
+    if (data.containsKey('title')) {
+      context.handle(
+          _titleMeta, title.isAcceptableOrUnknown(data['title']!, _titleMeta));
+    }
+    if (data.containsKey('url')) {
+      context.handle(
+          _urlMeta, url.isAcceptableOrUnknown(data['url']!, _urlMeta));
+    }
+    if (data.containsKey('number')) {
+      context.handle(_numberMeta,
+          number.isAcceptableOrUnknown(data['number']!, _numberMeta));
+    }
+    if (data.containsKey('state')) {
+      context.handle(
+          _stateMeta, state.isAcceptableOrUnknown(data['state']!, _stateMeta));
+    }
+    if (data.containsKey('body_md')) {
+      context.handle(_bodyMdMeta,
+          bodyMd.isAcceptableOrUnknown(data['body_md']!, _bodyMdMeta));
+    }
+    if (data.containsKey('meta_json')) {
+      context.handle(_metaJsonMeta,
+          metaJson.isAcceptableOrUnknown(data['meta_json']!, _metaJsonMeta));
+    }
+    if (data.containsKey('actions_json')) {
+      context.handle(
+          _actionsJsonMeta,
+          actionsJson.isAcceptableOrUnknown(
+              data['actions_json']!, _actionsJsonMeta));
+    }
+    if (data.containsKey('github_event_id')) {
+      context.handle(
+          _githubEventIdMeta,
+          githubEventId.isAcceptableOrUnknown(
+              data['github_event_id']!, _githubEventIdMeta));
+    }
+    if (data.containsKey('created_at')) {
+      context.handle(_createdAtMeta,
+          createdAt.isAcceptableOrUnknown(data['created_at']!, _createdAtMeta));
+    } else if (isInserting) {
+      context.missing(_createdAtMeta);
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {id};
+  @override
+  DbBotMessage map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return DbBotMessage(
+      id: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}id'])!,
+      threadId: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}thread_id'])!,
+      botLogin: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}bot_login'])!,
+      repoFullName: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}repo_full_name'])!,
+      kind: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}kind'])!,
+      title: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}title']),
+      url: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}url']),
+      number: attachedDatabase.typeMapping
+          .read(DriftSqlType.int, data['${effectivePrefix}number']),
+      state: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}state']),
+      bodyMd: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}body_md']),
+      metaJson: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}meta_json']),
+      actionsJson: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}actions_json'])!,
+      githubEventId: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}github_event_id']),
+      createdAt: attachedDatabase.typeMapping
+          .read(DriftSqlType.int, data['${effectivePrefix}created_at'])!,
+    );
+  }
+
+  @override
+  $BotMessagesTable createAlias(String alias) {
+    return $BotMessagesTable(attachedDatabase, alias);
+  }
+}
+
+class DbBotMessage extends DataClass implements Insertable<DbBotMessage> {
+  final String id;
+  final String threadId;
+  final String botLogin;
+  final String repoFullName;
+  final String kind;
+  final String? title;
+  final String? url;
+  final int? number;
+  final String? state;
+  final String? bodyMd;
+  final String? metaJson;
+  final String actionsJson;
+  final String? githubEventId;
+  final int createdAt;
+  const DbBotMessage(
+      {required this.id,
+      required this.threadId,
+      required this.botLogin,
+      required this.repoFullName,
+      required this.kind,
+      this.title,
+      this.url,
+      this.number,
+      this.state,
+      this.bodyMd,
+      this.metaJson,
+      required this.actionsJson,
+      this.githubEventId,
+      required this.createdAt});
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['id'] = Variable<String>(id);
+    map['thread_id'] = Variable<String>(threadId);
+    map['bot_login'] = Variable<String>(botLogin);
+    map['repo_full_name'] = Variable<String>(repoFullName);
+    map['kind'] = Variable<String>(kind);
+    if (!nullToAbsent || title != null) {
+      map['title'] = Variable<String>(title);
+    }
+    if (!nullToAbsent || url != null) {
+      map['url'] = Variable<String>(url);
+    }
+    if (!nullToAbsent || number != null) {
+      map['number'] = Variable<int>(number);
+    }
+    if (!nullToAbsent || state != null) {
+      map['state'] = Variable<String>(state);
+    }
+    if (!nullToAbsent || bodyMd != null) {
+      map['body_md'] = Variable<String>(bodyMd);
+    }
+    if (!nullToAbsent || metaJson != null) {
+      map['meta_json'] = Variable<String>(metaJson);
+    }
+    map['actions_json'] = Variable<String>(actionsJson);
+    if (!nullToAbsent || githubEventId != null) {
+      map['github_event_id'] = Variable<String>(githubEventId);
+    }
+    map['created_at'] = Variable<int>(createdAt);
+    return map;
+  }
+
+  BotMessagesCompanion toCompanion(bool nullToAbsent) {
+    return BotMessagesCompanion(
+      id: Value(id),
+      threadId: Value(threadId),
+      botLogin: Value(botLogin),
+      repoFullName: Value(repoFullName),
+      kind: Value(kind),
+      title:
+          title == null && nullToAbsent ? const Value.absent() : Value(title),
+      url: url == null && nullToAbsent ? const Value.absent() : Value(url),
+      number:
+          number == null && nullToAbsent ? const Value.absent() : Value(number),
+      state:
+          state == null && nullToAbsent ? const Value.absent() : Value(state),
+      bodyMd:
+          bodyMd == null && nullToAbsent ? const Value.absent() : Value(bodyMd),
+      metaJson: metaJson == null && nullToAbsent
+          ? const Value.absent()
+          : Value(metaJson),
+      actionsJson: Value(actionsJson),
+      githubEventId: githubEventId == null && nullToAbsent
+          ? const Value.absent()
+          : Value(githubEventId),
+      createdAt: Value(createdAt),
+    );
+  }
+
+  factory DbBotMessage.fromJson(Map<String, dynamic> json,
+      {ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return DbBotMessage(
+      id: serializer.fromJson<String>(json['id']),
+      threadId: serializer.fromJson<String>(json['threadId']),
+      botLogin: serializer.fromJson<String>(json['botLogin']),
+      repoFullName: serializer.fromJson<String>(json['repoFullName']),
+      kind: serializer.fromJson<String>(json['kind']),
+      title: serializer.fromJson<String?>(json['title']),
+      url: serializer.fromJson<String?>(json['url']),
+      number: serializer.fromJson<int?>(json['number']),
+      state: serializer.fromJson<String?>(json['state']),
+      bodyMd: serializer.fromJson<String?>(json['bodyMd']),
+      metaJson: serializer.fromJson<String?>(json['metaJson']),
+      actionsJson: serializer.fromJson<String>(json['actionsJson']),
+      githubEventId: serializer.fromJson<String?>(json['githubEventId']),
+      createdAt: serializer.fromJson<int>(json['createdAt']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'id': serializer.toJson<String>(id),
+      'threadId': serializer.toJson<String>(threadId),
+      'botLogin': serializer.toJson<String>(botLogin),
+      'repoFullName': serializer.toJson<String>(repoFullName),
+      'kind': serializer.toJson<String>(kind),
+      'title': serializer.toJson<String?>(title),
+      'url': serializer.toJson<String?>(url),
+      'number': serializer.toJson<int?>(number),
+      'state': serializer.toJson<String?>(state),
+      'bodyMd': serializer.toJson<String?>(bodyMd),
+      'metaJson': serializer.toJson<String?>(metaJson),
+      'actionsJson': serializer.toJson<String>(actionsJson),
+      'githubEventId': serializer.toJson<String?>(githubEventId),
+      'createdAt': serializer.toJson<int>(createdAt),
+    };
+  }
+
+  DbBotMessage copyWith(
+          {String? id,
+          String? threadId,
+          String? botLogin,
+          String? repoFullName,
+          String? kind,
+          Value<String?> title = const Value.absent(),
+          Value<String?> url = const Value.absent(),
+          Value<int?> number = const Value.absent(),
+          Value<String?> state = const Value.absent(),
+          Value<String?> bodyMd = const Value.absent(),
+          Value<String?> metaJson = const Value.absent(),
+          String? actionsJson,
+          Value<String?> githubEventId = const Value.absent(),
+          int? createdAt}) =>
+      DbBotMessage(
+        id: id ?? this.id,
+        threadId: threadId ?? this.threadId,
+        botLogin: botLogin ?? this.botLogin,
+        repoFullName: repoFullName ?? this.repoFullName,
+        kind: kind ?? this.kind,
+        title: title.present ? title.value : this.title,
+        url: url.present ? url.value : this.url,
+        number: number.present ? number.value : this.number,
+        state: state.present ? state.value : this.state,
+        bodyMd: bodyMd.present ? bodyMd.value : this.bodyMd,
+        metaJson: metaJson.present ? metaJson.value : this.metaJson,
+        actionsJson: actionsJson ?? this.actionsJson,
+        githubEventId:
+            githubEventId.present ? githubEventId.value : this.githubEventId,
+        createdAt: createdAt ?? this.createdAt,
+      );
+  DbBotMessage copyWithCompanion(BotMessagesCompanion data) {
+    return DbBotMessage(
+      id: data.id.present ? data.id.value : this.id,
+      threadId: data.threadId.present ? data.threadId.value : this.threadId,
+      botLogin: data.botLogin.present ? data.botLogin.value : this.botLogin,
+      repoFullName: data.repoFullName.present
+          ? data.repoFullName.value
+          : this.repoFullName,
+      kind: data.kind.present ? data.kind.value : this.kind,
+      title: data.title.present ? data.title.value : this.title,
+      url: data.url.present ? data.url.value : this.url,
+      number: data.number.present ? data.number.value : this.number,
+      state: data.state.present ? data.state.value : this.state,
+      bodyMd: data.bodyMd.present ? data.bodyMd.value : this.bodyMd,
+      metaJson: data.metaJson.present ? data.metaJson.value : this.metaJson,
+      actionsJson:
+          data.actionsJson.present ? data.actionsJson.value : this.actionsJson,
+      githubEventId: data.githubEventId.present
+          ? data.githubEventId.value
+          : this.githubEventId,
+      createdAt: data.createdAt.present ? data.createdAt.value : this.createdAt,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('DbBotMessage(')
+          ..write('id: $id, ')
+          ..write('threadId: $threadId, ')
+          ..write('botLogin: $botLogin, ')
+          ..write('repoFullName: $repoFullName, ')
+          ..write('kind: $kind, ')
+          ..write('title: $title, ')
+          ..write('url: $url, ')
+          ..write('number: $number, ')
+          ..write('state: $state, ')
+          ..write('bodyMd: $bodyMd, ')
+          ..write('metaJson: $metaJson, ')
+          ..write('actionsJson: $actionsJson, ')
+          ..write('githubEventId: $githubEventId, ')
+          ..write('createdAt: $createdAt')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(
+      id,
+      threadId,
+      botLogin,
+      repoFullName,
+      kind,
+      title,
+      url,
+      number,
+      state,
+      bodyMd,
+      metaJson,
+      actionsJson,
+      githubEventId,
+      createdAt);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is DbBotMessage &&
+          other.id == this.id &&
+          other.threadId == this.threadId &&
+          other.botLogin == this.botLogin &&
+          other.repoFullName == this.repoFullName &&
+          other.kind == this.kind &&
+          other.title == this.title &&
+          other.url == this.url &&
+          other.number == this.number &&
+          other.state == this.state &&
+          other.bodyMd == this.bodyMd &&
+          other.metaJson == this.metaJson &&
+          other.actionsJson == this.actionsJson &&
+          other.githubEventId == this.githubEventId &&
+          other.createdAt == this.createdAt);
+}
+
+class BotMessagesCompanion extends UpdateCompanion<DbBotMessage> {
+  final Value<String> id;
+  final Value<String> threadId;
+  final Value<String> botLogin;
+  final Value<String> repoFullName;
+  final Value<String> kind;
+  final Value<String?> title;
+  final Value<String?> url;
+  final Value<int?> number;
+  final Value<String?> state;
+  final Value<String?> bodyMd;
+  final Value<String?> metaJson;
+  final Value<String> actionsJson;
+  final Value<String?> githubEventId;
+  final Value<int> createdAt;
+  final Value<int> rowid;
+  const BotMessagesCompanion({
+    this.id = const Value.absent(),
+    this.threadId = const Value.absent(),
+    this.botLogin = const Value.absent(),
+    this.repoFullName = const Value.absent(),
+    this.kind = const Value.absent(),
+    this.title = const Value.absent(),
+    this.url = const Value.absent(),
+    this.number = const Value.absent(),
+    this.state = const Value.absent(),
+    this.bodyMd = const Value.absent(),
+    this.metaJson = const Value.absent(),
+    this.actionsJson = const Value.absent(),
+    this.githubEventId = const Value.absent(),
+    this.createdAt = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  BotMessagesCompanion.insert({
+    required String id,
+    required String threadId,
+    required String botLogin,
+    required String repoFullName,
+    required String kind,
+    this.title = const Value.absent(),
+    this.url = const Value.absent(),
+    this.number = const Value.absent(),
+    this.state = const Value.absent(),
+    this.bodyMd = const Value.absent(),
+    this.metaJson = const Value.absent(),
+    this.actionsJson = const Value.absent(),
+    this.githubEventId = const Value.absent(),
+    required int createdAt,
+    this.rowid = const Value.absent(),
+  })  : id = Value(id),
+        threadId = Value(threadId),
+        botLogin = Value(botLogin),
+        repoFullName = Value(repoFullName),
+        kind = Value(kind),
+        createdAt = Value(createdAt);
+  static Insertable<DbBotMessage> custom({
+    Expression<String>? id,
+    Expression<String>? threadId,
+    Expression<String>? botLogin,
+    Expression<String>? repoFullName,
+    Expression<String>? kind,
+    Expression<String>? title,
+    Expression<String>? url,
+    Expression<int>? number,
+    Expression<String>? state,
+    Expression<String>? bodyMd,
+    Expression<String>? metaJson,
+    Expression<String>? actionsJson,
+    Expression<String>? githubEventId,
+    Expression<int>? createdAt,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (id != null) 'id': id,
+      if (threadId != null) 'thread_id': threadId,
+      if (botLogin != null) 'bot_login': botLogin,
+      if (repoFullName != null) 'repo_full_name': repoFullName,
+      if (kind != null) 'kind': kind,
+      if (title != null) 'title': title,
+      if (url != null) 'url': url,
+      if (number != null) 'number': number,
+      if (state != null) 'state': state,
+      if (bodyMd != null) 'body_md': bodyMd,
+      if (metaJson != null) 'meta_json': metaJson,
+      if (actionsJson != null) 'actions_json': actionsJson,
+      if (githubEventId != null) 'github_event_id': githubEventId,
+      if (createdAt != null) 'created_at': createdAt,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  BotMessagesCompanion copyWith(
+      {Value<String>? id,
+      Value<String>? threadId,
+      Value<String>? botLogin,
+      Value<String>? repoFullName,
+      Value<String>? kind,
+      Value<String?>? title,
+      Value<String?>? url,
+      Value<int?>? number,
+      Value<String?>? state,
+      Value<String?>? bodyMd,
+      Value<String?>? metaJson,
+      Value<String>? actionsJson,
+      Value<String?>? githubEventId,
+      Value<int>? createdAt,
+      Value<int>? rowid}) {
+    return BotMessagesCompanion(
+      id: id ?? this.id,
+      threadId: threadId ?? this.threadId,
+      botLogin: botLogin ?? this.botLogin,
+      repoFullName: repoFullName ?? this.repoFullName,
+      kind: kind ?? this.kind,
+      title: title ?? this.title,
+      url: url ?? this.url,
+      number: number ?? this.number,
+      state: state ?? this.state,
+      bodyMd: bodyMd ?? this.bodyMd,
+      metaJson: metaJson ?? this.metaJson,
+      actionsJson: actionsJson ?? this.actionsJson,
+      githubEventId: githubEventId ?? this.githubEventId,
+      createdAt: createdAt ?? this.createdAt,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (id.present) {
+      map['id'] = Variable<String>(id.value);
+    }
+    if (threadId.present) {
+      map['thread_id'] = Variable<String>(threadId.value);
+    }
+    if (botLogin.present) {
+      map['bot_login'] = Variable<String>(botLogin.value);
+    }
+    if (repoFullName.present) {
+      map['repo_full_name'] = Variable<String>(repoFullName.value);
+    }
+    if (kind.present) {
+      map['kind'] = Variable<String>(kind.value);
+    }
+    if (title.present) {
+      map['title'] = Variable<String>(title.value);
+    }
+    if (url.present) {
+      map['url'] = Variable<String>(url.value);
+    }
+    if (number.present) {
+      map['number'] = Variable<int>(number.value);
+    }
+    if (state.present) {
+      map['state'] = Variable<String>(state.value);
+    }
+    if (bodyMd.present) {
+      map['body_md'] = Variable<String>(bodyMd.value);
+    }
+    if (metaJson.present) {
+      map['meta_json'] = Variable<String>(metaJson.value);
+    }
+    if (actionsJson.present) {
+      map['actions_json'] = Variable<String>(actionsJson.value);
+    }
+    if (githubEventId.present) {
+      map['github_event_id'] = Variable<String>(githubEventId.value);
+    }
+    if (createdAt.present) {
+      map['created_at'] = Variable<int>(createdAt.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('BotMessagesCompanion(')
+          ..write('id: $id, ')
+          ..write('threadId: $threadId, ')
+          ..write('botLogin: $botLogin, ')
+          ..write('repoFullName: $repoFullName, ')
+          ..write('kind: $kind, ')
+          ..write('title: $title, ')
+          ..write('url: $url, ')
+          ..write('number: $number, ')
+          ..write('state: $state, ')
+          ..write('bodyMd: $bodyMd, ')
+          ..write('metaJson: $metaJson, ')
+          ..write('actionsJson: $actionsJson, ')
+          ..write('githubEventId: $githubEventId, ')
+          ..write('createdAt: $createdAt, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
 abstract class _$AppDatabase extends GeneratedDatabase {
   _$AppDatabase(QueryExecutor e) : super(e);
   $AppDatabaseManager get managers => $AppDatabaseManager(this);
@@ -4166,6 +5907,9 @@ abstract class _$AppDatabase extends GeneratedDatabase {
   late final $MentionsTable mentions = $MentionsTable(this);
   late final $PendingMediaQueueTable pendingMediaQueue =
       $PendingMediaQueueTable(this);
+  late final $BotsTable bots = $BotsTable(this);
+  late final $BotThreadsTable botThreads = $BotThreadsTable(this);
+  late final $BotMessagesTable botMessages = $BotMessagesTable(this);
   late final Index offlineInboxServerId = Index('offline_inbox_server_id',
       'CREATE UNIQUE INDEX offline_inbox_server_id ON offline_inbox (server_id)');
   late final Index offlineInboxRecipientCreated = Index(
@@ -4177,6 +5921,12 @@ abstract class _$AppDatabase extends GeneratedDatabase {
       'CREATE INDEX messages_group_created ON messages (group_id, created_at)');
   late final Index messagesPending = Index('messages_pending',
       'CREATE INDEX messages_pending ON messages (delivery_status, next_attempt_at)');
+  late final Index botThreadsUserRepoBot = Index('bot_threads_user_repo_bot',
+      'CREATE UNIQUE INDEX bot_threads_user_repo_bot ON bot_threads (username, repo_id, bot_login)');
+  late final Index botThreadsUsernameLast = Index('bot_threads_username_last',
+      'CREATE INDEX bot_threads_username_last ON bot_threads (username, last_message_at)');
+  late final Index botMessagesThreadCursor = Index('bot_messages_thread_cursor',
+      'CREATE INDEX bot_messages_thread_cursor ON bot_messages (thread_id, created_at, id)');
   @override
   Iterable<TableInfo<Table, Object?>> get allTables =>
       allSchemaEntities.whereType<TableInfo<Table, Object?>>();
@@ -4193,11 +5943,17 @@ abstract class _$AppDatabase extends GeneratedDatabase {
         exploreLikes,
         mentions,
         pendingMediaQueue,
+        bots,
+        botThreads,
+        botMessages,
         offlineInboxServerId,
         offlineInboxRecipientCreated,
         messagesPeerCreated,
         messagesGroupCreated,
-        messagesPending
+        messagesPending,
+        botThreadsUserRepoBot,
+        botThreadsUsernameLast,
+        botMessagesThreadCursor
       ];
 }
 
@@ -4843,6 +6599,11 @@ typedef $$MessagesTableCreateCompanionBuilder = MessagesCompanion Function({
   Value<String?> irohBlobTicket,
   Value<bool> isSyncedToGitHub,
   required int createdAt,
+  Value<int?> editedAt,
+  Value<String?> replyToClientId,
+  Value<String?> replyToSender,
+  Value<String?> replyToSnippet,
+  Value<String?> senderClientId,
 });
 typedef $$MessagesTableUpdateCompanionBuilder = MessagesCompanion Function({
   Value<int> id,
@@ -4860,6 +6621,11 @@ typedef $$MessagesTableUpdateCompanionBuilder = MessagesCompanion Function({
   Value<String?> irohBlobTicket,
   Value<bool> isSyncedToGitHub,
   Value<int> createdAt,
+  Value<int?> editedAt,
+  Value<String?> replyToClientId,
+  Value<String?> replyToSender,
+  Value<String?> replyToSnippet,
+  Value<String?> senderClientId,
 });
 
 class $$MessagesTableFilterComposer
@@ -4921,6 +6687,24 @@ class $$MessagesTableFilterComposer
 
   ColumnFilters<int> get createdAt => $composableBuilder(
       column: $table.createdAt, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<int> get editedAt => $composableBuilder(
+      column: $table.editedAt, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get replyToClientId => $composableBuilder(
+      column: $table.replyToClientId,
+      builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get replyToSender => $composableBuilder(
+      column: $table.replyToSender, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get replyToSnippet => $composableBuilder(
+      column: $table.replyToSnippet,
+      builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get senderClientId => $composableBuilder(
+      column: $table.senderClientId,
+      builder: (column) => ColumnFilters(column));
 }
 
 class $$MessagesTableOrderingComposer
@@ -4984,6 +6768,25 @@ class $$MessagesTableOrderingComposer
 
   ColumnOrderings<int> get createdAt => $composableBuilder(
       column: $table.createdAt, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<int> get editedAt => $composableBuilder(
+      column: $table.editedAt, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get replyToClientId => $composableBuilder(
+      column: $table.replyToClientId,
+      builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get replyToSender => $composableBuilder(
+      column: $table.replyToSender,
+      builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get replyToSnippet => $composableBuilder(
+      column: $table.replyToSnippet,
+      builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get senderClientId => $composableBuilder(
+      column: $table.senderClientId,
+      builder: (column) => ColumnOrderings(column));
 }
 
 class $$MessagesTableAnnotationComposer
@@ -5039,6 +6842,21 @@ class $$MessagesTableAnnotationComposer
 
   GeneratedColumn<int> get createdAt =>
       $composableBuilder(column: $table.createdAt, builder: (column) => column);
+
+  GeneratedColumn<int> get editedAt =>
+      $composableBuilder(column: $table.editedAt, builder: (column) => column);
+
+  GeneratedColumn<String> get replyToClientId => $composableBuilder(
+      column: $table.replyToClientId, builder: (column) => column);
+
+  GeneratedColumn<String> get replyToSender => $composableBuilder(
+      column: $table.replyToSender, builder: (column) => column);
+
+  GeneratedColumn<String> get replyToSnippet => $composableBuilder(
+      column: $table.replyToSnippet, builder: (column) => column);
+
+  GeneratedColumn<String> get senderClientId => $composableBuilder(
+      column: $table.senderClientId, builder: (column) => column);
 }
 
 class $$MessagesTableTableManager extends RootTableManager<
@@ -5079,6 +6897,11 @@ class $$MessagesTableTableManager extends RootTableManager<
             Value<String?> irohBlobTicket = const Value.absent(),
             Value<bool> isSyncedToGitHub = const Value.absent(),
             Value<int> createdAt = const Value.absent(),
+            Value<int?> editedAt = const Value.absent(),
+            Value<String?> replyToClientId = const Value.absent(),
+            Value<String?> replyToSender = const Value.absent(),
+            Value<String?> replyToSnippet = const Value.absent(),
+            Value<String?> senderClientId = const Value.absent(),
           }) =>
               MessagesCompanion(
             id: id,
@@ -5096,6 +6919,11 @@ class $$MessagesTableTableManager extends RootTableManager<
             irohBlobTicket: irohBlobTicket,
             isSyncedToGitHub: isSyncedToGitHub,
             createdAt: createdAt,
+            editedAt: editedAt,
+            replyToClientId: replyToClientId,
+            replyToSender: replyToSender,
+            replyToSnippet: replyToSnippet,
+            senderClientId: senderClientId,
           ),
           createCompanionCallback: ({
             Value<int> id = const Value.absent(),
@@ -5113,6 +6941,11 @@ class $$MessagesTableTableManager extends RootTableManager<
             Value<String?> irohBlobTicket = const Value.absent(),
             Value<bool> isSyncedToGitHub = const Value.absent(),
             required int createdAt,
+            Value<int?> editedAt = const Value.absent(),
+            Value<String?> replyToClientId = const Value.absent(),
+            Value<String?> replyToSender = const Value.absent(),
+            Value<String?> replyToSnippet = const Value.absent(),
+            Value<String?> senderClientId = const Value.absent(),
           }) =>
               MessagesCompanion.insert(
             id: id,
@@ -5130,6 +6963,11 @@ class $$MessagesTableTableManager extends RootTableManager<
             irohBlobTicket: irohBlobTicket,
             isSyncedToGitHub: isSyncedToGitHub,
             createdAt: createdAt,
+            editedAt: editedAt,
+            replyToClientId: replyToClientId,
+            replyToSender: replyToSender,
+            replyToSnippet: replyToSnippet,
+            senderClientId: senderClientId,
           ),
           withReferenceMapper: (p0) => p0
               .map((e) => (
@@ -6373,6 +8211,1085 @@ typedef $$PendingMediaQueueTableProcessedTableManager = ProcessedTableManager<
     ),
     DbPendingMedia,
     PrefetchHooks Function()>;
+typedef $$BotsTableCreateCompanionBuilder = BotsCompanion Function({
+  required String login,
+  required String displayName,
+  Value<String?> avatarUrl,
+  Value<String> supportedCommandsJson,
+  required int createdAt,
+  Value<int> rowid,
+});
+typedef $$BotsTableUpdateCompanionBuilder = BotsCompanion Function({
+  Value<String> login,
+  Value<String> displayName,
+  Value<String?> avatarUrl,
+  Value<String> supportedCommandsJson,
+  Value<int> createdAt,
+  Value<int> rowid,
+});
+
+final class $$BotsTableReferences
+    extends BaseReferences<_$AppDatabase, $BotsTable, DbBot> {
+  $$BotsTableReferences(super.$_db, super.$_table, super.$_typedResult);
+
+  static MultiTypedResultKey<$BotThreadsTable, List<DbBotThread>>
+      _botThreadsRefsTable(_$AppDatabase db) =>
+          MultiTypedResultKey.fromTable(db.botThreads,
+              aliasName: 'bots__login__bot_threads__bot_login');
+
+  $$BotThreadsTableProcessedTableManager get botThreadsRefs {
+    final manager = $$BotThreadsTableTableManager($_db, $_db.botThreads).filter(
+        (f) => f.botLogin.login.sqlEquals($_itemColumn<String>('login')!));
+
+    final cache = $_typedResult.readTableOrNull(_botThreadsRefsTable($_db));
+    return ProcessedTableManager(
+        manager.$state.copyWith(prefetchedData: cache));
+  }
+}
+
+class $$BotsTableFilterComposer extends Composer<_$AppDatabase, $BotsTable> {
+  $$BotsTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<String> get login => $composableBuilder(
+      column: $table.login, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get displayName => $composableBuilder(
+      column: $table.displayName, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get avatarUrl => $composableBuilder(
+      column: $table.avatarUrl, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get supportedCommandsJson => $composableBuilder(
+      column: $table.supportedCommandsJson,
+      builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<int> get createdAt => $composableBuilder(
+      column: $table.createdAt, builder: (column) => ColumnFilters(column));
+
+  Expression<bool> botThreadsRefs(
+      Expression<bool> Function($$BotThreadsTableFilterComposer f) f) {
+    final $$BotThreadsTableFilterComposer composer = $composerBuilder(
+        composer: this,
+        getCurrentColumn: (t) => t.login,
+        referencedTable: $db.botThreads,
+        getReferencedColumn: (t) => t.botLogin,
+        builder: (joinBuilder,
+                {$addJoinBuilderToRootComposer,
+                $removeJoinBuilderFromRootComposer}) =>
+            $$BotThreadsTableFilterComposer(
+              $db: $db,
+              $table: $db.botThreads,
+              $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+              joinBuilder: joinBuilder,
+              $removeJoinBuilderFromRootComposer:
+                  $removeJoinBuilderFromRootComposer,
+            ));
+    return f(composer);
+  }
+}
+
+class $$BotsTableOrderingComposer extends Composer<_$AppDatabase, $BotsTable> {
+  $$BotsTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<String> get login => $composableBuilder(
+      column: $table.login, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get displayName => $composableBuilder(
+      column: $table.displayName, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get avatarUrl => $composableBuilder(
+      column: $table.avatarUrl, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get supportedCommandsJson => $composableBuilder(
+      column: $table.supportedCommandsJson,
+      builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<int> get createdAt => $composableBuilder(
+      column: $table.createdAt, builder: (column) => ColumnOrderings(column));
+}
+
+class $$BotsTableAnnotationComposer
+    extends Composer<_$AppDatabase, $BotsTable> {
+  $$BotsTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<String> get login =>
+      $composableBuilder(column: $table.login, builder: (column) => column);
+
+  GeneratedColumn<String> get displayName => $composableBuilder(
+      column: $table.displayName, builder: (column) => column);
+
+  GeneratedColumn<String> get avatarUrl =>
+      $composableBuilder(column: $table.avatarUrl, builder: (column) => column);
+
+  GeneratedColumn<String> get supportedCommandsJson => $composableBuilder(
+      column: $table.supportedCommandsJson, builder: (column) => column);
+
+  GeneratedColumn<int> get createdAt =>
+      $composableBuilder(column: $table.createdAt, builder: (column) => column);
+
+  Expression<T> botThreadsRefs<T extends Object>(
+      Expression<T> Function($$BotThreadsTableAnnotationComposer a) f) {
+    final $$BotThreadsTableAnnotationComposer composer = $composerBuilder(
+        composer: this,
+        getCurrentColumn: (t) => t.login,
+        referencedTable: $db.botThreads,
+        getReferencedColumn: (t) => t.botLogin,
+        builder: (joinBuilder,
+                {$addJoinBuilderToRootComposer,
+                $removeJoinBuilderFromRootComposer}) =>
+            $$BotThreadsTableAnnotationComposer(
+              $db: $db,
+              $table: $db.botThreads,
+              $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+              joinBuilder: joinBuilder,
+              $removeJoinBuilderFromRootComposer:
+                  $removeJoinBuilderFromRootComposer,
+            ));
+    return f(composer);
+  }
+}
+
+class $$BotsTableTableManager extends RootTableManager<
+    _$AppDatabase,
+    $BotsTable,
+    DbBot,
+    $$BotsTableFilterComposer,
+    $$BotsTableOrderingComposer,
+    $$BotsTableAnnotationComposer,
+    $$BotsTableCreateCompanionBuilder,
+    $$BotsTableUpdateCompanionBuilder,
+    (DbBot, $$BotsTableReferences),
+    DbBot,
+    PrefetchHooks Function({bool botThreadsRefs})> {
+  $$BotsTableTableManager(_$AppDatabase db, $BotsTable table)
+      : super(TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$BotsTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$BotsTableOrderingComposer($db: db, $table: table),
+          createComputedFieldComposer: () =>
+              $$BotsTableAnnotationComposer($db: db, $table: table),
+          updateCompanionCallback: ({
+            Value<String> login = const Value.absent(),
+            Value<String> displayName = const Value.absent(),
+            Value<String?> avatarUrl = const Value.absent(),
+            Value<String> supportedCommandsJson = const Value.absent(),
+            Value<int> createdAt = const Value.absent(),
+            Value<int> rowid = const Value.absent(),
+          }) =>
+              BotsCompanion(
+            login: login,
+            displayName: displayName,
+            avatarUrl: avatarUrl,
+            supportedCommandsJson: supportedCommandsJson,
+            createdAt: createdAt,
+            rowid: rowid,
+          ),
+          createCompanionCallback: ({
+            required String login,
+            required String displayName,
+            Value<String?> avatarUrl = const Value.absent(),
+            Value<String> supportedCommandsJson = const Value.absent(),
+            required int createdAt,
+            Value<int> rowid = const Value.absent(),
+          }) =>
+              BotsCompanion.insert(
+            login: login,
+            displayName: displayName,
+            avatarUrl: avatarUrl,
+            supportedCommandsJson: supportedCommandsJson,
+            createdAt: createdAt,
+            rowid: rowid,
+          ),
+          withReferenceMapper: (p0) => p0
+              .map((e) => (
+                    e.readTable<$BotsTable, DbBot>(table),
+                    $$BotsTableReferences(db, table, e)
+                  ))
+              .toList(),
+          prefetchHooksCallback: ({botThreadsRefs = false}) {
+            return PrefetchHooks(
+              db: db,
+              explicitlyWatchedTables: [if (botThreadsRefs) db.botThreads],
+              addJoins: null,
+              getPrefetchedDataCallback: (items) async {
+                return [
+                  if (botThreadsRefs)
+                    await $_getPrefetchedDataByColumns<DbBot, $BotsTable,
+                            DbBotThread, $BotThreadsTable>(
+                        currentTable: table,
+                        referencedTable:
+                            $$BotsTableReferences._botThreadsRefsTable(db),
+                        managerFromTypedResult: (p0) =>
+                            $$BotsTableReferences(db, table, p0).botThreadsRefs,
+                        currentColumn: 'login',
+                        referencedColumn: 'bot_login',
+                        typedResults: items)
+                ];
+              },
+            );
+          },
+        ));
+}
+
+typedef $$BotsTableProcessedTableManager = ProcessedTableManager<
+    _$AppDatabase,
+    $BotsTable,
+    DbBot,
+    $$BotsTableFilterComposer,
+    $$BotsTableOrderingComposer,
+    $$BotsTableAnnotationComposer,
+    $$BotsTableCreateCompanionBuilder,
+    $$BotsTableUpdateCompanionBuilder,
+    (DbBot, $$BotsTableReferences),
+    DbBot,
+    PrefetchHooks Function({bool botThreadsRefs})>;
+typedef $$BotThreadsTableCreateCompanionBuilder = BotThreadsCompanion Function({
+  required String id,
+  required String username,
+  required int repoId,
+  required String repoFullName,
+  required String botLogin,
+  Value<bool> isMuted,
+  Value<int> unreadCount,
+  Value<int?> lastReadAt,
+  Value<int?> lastMessageAt,
+  required int createdAt,
+  Value<int> rowid,
+});
+typedef $$BotThreadsTableUpdateCompanionBuilder = BotThreadsCompanion Function({
+  Value<String> id,
+  Value<String> username,
+  Value<int> repoId,
+  Value<String> repoFullName,
+  Value<String> botLogin,
+  Value<bool> isMuted,
+  Value<int> unreadCount,
+  Value<int?> lastReadAt,
+  Value<int?> lastMessageAt,
+  Value<int> createdAt,
+  Value<int> rowid,
+});
+
+final class $$BotThreadsTableReferences
+    extends BaseReferences<_$AppDatabase, $BotThreadsTable, DbBotThread> {
+  $$BotThreadsTableReferences(super.$_db, super.$_table, super.$_typedResult);
+
+  static $BotsTable _botLoginTable(_$AppDatabase db) =>
+      db.bots.createAlias('bot_threads__bot_login__bots__login');
+
+  $$BotsTableProcessedTableManager get botLogin {
+    final $_column = $_itemColumn<String>('bot_login')!;
+
+    final manager = $$BotsTableTableManager($_db, $_db.bots)
+        .filter((f) => f.login.sqlEquals($_column));
+    final item = $_typedResult.readTableOrNull(_botLoginTable($_db));
+    if (item == null) return manager;
+    return ProcessedTableManager(
+        manager.$state.copyWith(prefetchedData: [item]));
+  }
+
+  static MultiTypedResultKey<$BotMessagesTable, List<DbBotMessage>>
+      _botMessagesRefsTable(_$AppDatabase db) =>
+          MultiTypedResultKey.fromTable(db.botMessages,
+              aliasName: 'bot_threads__id__bot_messages__thread_id');
+
+  $$BotMessagesTableProcessedTableManager get botMessagesRefs {
+    final manager = $$BotMessagesTableTableManager($_db, $_db.botMessages)
+        .filter((f) => f.threadId.id.sqlEquals($_itemColumn<String>('id')!));
+
+    final cache = $_typedResult.readTableOrNull(_botMessagesRefsTable($_db));
+    return ProcessedTableManager(
+        manager.$state.copyWith(prefetchedData: cache));
+  }
+}
+
+class $$BotThreadsTableFilterComposer
+    extends Composer<_$AppDatabase, $BotThreadsTable> {
+  $$BotThreadsTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<String> get id => $composableBuilder(
+      column: $table.id, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get username => $composableBuilder(
+      column: $table.username, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<int> get repoId => $composableBuilder(
+      column: $table.repoId, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get repoFullName => $composableBuilder(
+      column: $table.repoFullName, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<bool> get isMuted => $composableBuilder(
+      column: $table.isMuted, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<int> get unreadCount => $composableBuilder(
+      column: $table.unreadCount, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<int> get lastReadAt => $composableBuilder(
+      column: $table.lastReadAt, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<int> get lastMessageAt => $composableBuilder(
+      column: $table.lastMessageAt, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<int> get createdAt => $composableBuilder(
+      column: $table.createdAt, builder: (column) => ColumnFilters(column));
+
+  $$BotsTableFilterComposer get botLogin {
+    final $$BotsTableFilterComposer composer = $composerBuilder(
+        composer: this,
+        getCurrentColumn: (t) => t.botLogin,
+        referencedTable: $db.bots,
+        getReferencedColumn: (t) => t.login,
+        builder: (joinBuilder,
+                {$addJoinBuilderToRootComposer,
+                $removeJoinBuilderFromRootComposer}) =>
+            $$BotsTableFilterComposer(
+              $db: $db,
+              $table: $db.bots,
+              $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+              joinBuilder: joinBuilder,
+              $removeJoinBuilderFromRootComposer:
+                  $removeJoinBuilderFromRootComposer,
+            ));
+    return composer;
+  }
+
+  Expression<bool> botMessagesRefs(
+      Expression<bool> Function($$BotMessagesTableFilterComposer f) f) {
+    final $$BotMessagesTableFilterComposer composer = $composerBuilder(
+        composer: this,
+        getCurrentColumn: (t) => t.id,
+        referencedTable: $db.botMessages,
+        getReferencedColumn: (t) => t.threadId,
+        builder: (joinBuilder,
+                {$addJoinBuilderToRootComposer,
+                $removeJoinBuilderFromRootComposer}) =>
+            $$BotMessagesTableFilterComposer(
+              $db: $db,
+              $table: $db.botMessages,
+              $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+              joinBuilder: joinBuilder,
+              $removeJoinBuilderFromRootComposer:
+                  $removeJoinBuilderFromRootComposer,
+            ));
+    return f(composer);
+  }
+}
+
+class $$BotThreadsTableOrderingComposer
+    extends Composer<_$AppDatabase, $BotThreadsTable> {
+  $$BotThreadsTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<String> get id => $composableBuilder(
+      column: $table.id, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get username => $composableBuilder(
+      column: $table.username, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<int> get repoId => $composableBuilder(
+      column: $table.repoId, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get repoFullName => $composableBuilder(
+      column: $table.repoFullName,
+      builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<bool> get isMuted => $composableBuilder(
+      column: $table.isMuted, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<int> get unreadCount => $composableBuilder(
+      column: $table.unreadCount, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<int> get lastReadAt => $composableBuilder(
+      column: $table.lastReadAt, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<int> get lastMessageAt => $composableBuilder(
+      column: $table.lastMessageAt,
+      builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<int> get createdAt => $composableBuilder(
+      column: $table.createdAt, builder: (column) => ColumnOrderings(column));
+
+  $$BotsTableOrderingComposer get botLogin {
+    final $$BotsTableOrderingComposer composer = $composerBuilder(
+        composer: this,
+        getCurrentColumn: (t) => t.botLogin,
+        referencedTable: $db.bots,
+        getReferencedColumn: (t) => t.login,
+        builder: (joinBuilder,
+                {$addJoinBuilderToRootComposer,
+                $removeJoinBuilderFromRootComposer}) =>
+            $$BotsTableOrderingComposer(
+              $db: $db,
+              $table: $db.bots,
+              $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+              joinBuilder: joinBuilder,
+              $removeJoinBuilderFromRootComposer:
+                  $removeJoinBuilderFromRootComposer,
+            ));
+    return composer;
+  }
+}
+
+class $$BotThreadsTableAnnotationComposer
+    extends Composer<_$AppDatabase, $BotThreadsTable> {
+  $$BotThreadsTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<String> get id =>
+      $composableBuilder(column: $table.id, builder: (column) => column);
+
+  GeneratedColumn<String> get username =>
+      $composableBuilder(column: $table.username, builder: (column) => column);
+
+  GeneratedColumn<int> get repoId =>
+      $composableBuilder(column: $table.repoId, builder: (column) => column);
+
+  GeneratedColumn<String> get repoFullName => $composableBuilder(
+      column: $table.repoFullName, builder: (column) => column);
+
+  GeneratedColumn<bool> get isMuted =>
+      $composableBuilder(column: $table.isMuted, builder: (column) => column);
+
+  GeneratedColumn<int> get unreadCount => $composableBuilder(
+      column: $table.unreadCount, builder: (column) => column);
+
+  GeneratedColumn<int> get lastReadAt => $composableBuilder(
+      column: $table.lastReadAt, builder: (column) => column);
+
+  GeneratedColumn<int> get lastMessageAt => $composableBuilder(
+      column: $table.lastMessageAt, builder: (column) => column);
+
+  GeneratedColumn<int> get createdAt =>
+      $composableBuilder(column: $table.createdAt, builder: (column) => column);
+
+  $$BotsTableAnnotationComposer get botLogin {
+    final $$BotsTableAnnotationComposer composer = $composerBuilder(
+        composer: this,
+        getCurrentColumn: (t) => t.botLogin,
+        referencedTable: $db.bots,
+        getReferencedColumn: (t) => t.login,
+        builder: (joinBuilder,
+                {$addJoinBuilderToRootComposer,
+                $removeJoinBuilderFromRootComposer}) =>
+            $$BotsTableAnnotationComposer(
+              $db: $db,
+              $table: $db.bots,
+              $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+              joinBuilder: joinBuilder,
+              $removeJoinBuilderFromRootComposer:
+                  $removeJoinBuilderFromRootComposer,
+            ));
+    return composer;
+  }
+
+  Expression<T> botMessagesRefs<T extends Object>(
+      Expression<T> Function($$BotMessagesTableAnnotationComposer a) f) {
+    final $$BotMessagesTableAnnotationComposer composer = $composerBuilder(
+        composer: this,
+        getCurrentColumn: (t) => t.id,
+        referencedTable: $db.botMessages,
+        getReferencedColumn: (t) => t.threadId,
+        builder: (joinBuilder,
+                {$addJoinBuilderToRootComposer,
+                $removeJoinBuilderFromRootComposer}) =>
+            $$BotMessagesTableAnnotationComposer(
+              $db: $db,
+              $table: $db.botMessages,
+              $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+              joinBuilder: joinBuilder,
+              $removeJoinBuilderFromRootComposer:
+                  $removeJoinBuilderFromRootComposer,
+            ));
+    return f(composer);
+  }
+}
+
+class $$BotThreadsTableTableManager extends RootTableManager<
+    _$AppDatabase,
+    $BotThreadsTable,
+    DbBotThread,
+    $$BotThreadsTableFilterComposer,
+    $$BotThreadsTableOrderingComposer,
+    $$BotThreadsTableAnnotationComposer,
+    $$BotThreadsTableCreateCompanionBuilder,
+    $$BotThreadsTableUpdateCompanionBuilder,
+    (DbBotThread, $$BotThreadsTableReferences),
+    DbBotThread,
+    PrefetchHooks Function({bool botLogin, bool botMessagesRefs})> {
+  $$BotThreadsTableTableManager(_$AppDatabase db, $BotThreadsTable table)
+      : super(TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$BotThreadsTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$BotThreadsTableOrderingComposer($db: db, $table: table),
+          createComputedFieldComposer: () =>
+              $$BotThreadsTableAnnotationComposer($db: db, $table: table),
+          updateCompanionCallback: ({
+            Value<String> id = const Value.absent(),
+            Value<String> username = const Value.absent(),
+            Value<int> repoId = const Value.absent(),
+            Value<String> repoFullName = const Value.absent(),
+            Value<String> botLogin = const Value.absent(),
+            Value<bool> isMuted = const Value.absent(),
+            Value<int> unreadCount = const Value.absent(),
+            Value<int?> lastReadAt = const Value.absent(),
+            Value<int?> lastMessageAt = const Value.absent(),
+            Value<int> createdAt = const Value.absent(),
+            Value<int> rowid = const Value.absent(),
+          }) =>
+              BotThreadsCompanion(
+            id: id,
+            username: username,
+            repoId: repoId,
+            repoFullName: repoFullName,
+            botLogin: botLogin,
+            isMuted: isMuted,
+            unreadCount: unreadCount,
+            lastReadAt: lastReadAt,
+            lastMessageAt: lastMessageAt,
+            createdAt: createdAt,
+            rowid: rowid,
+          ),
+          createCompanionCallback: ({
+            required String id,
+            required String username,
+            required int repoId,
+            required String repoFullName,
+            required String botLogin,
+            Value<bool> isMuted = const Value.absent(),
+            Value<int> unreadCount = const Value.absent(),
+            Value<int?> lastReadAt = const Value.absent(),
+            Value<int?> lastMessageAt = const Value.absent(),
+            required int createdAt,
+            Value<int> rowid = const Value.absent(),
+          }) =>
+              BotThreadsCompanion.insert(
+            id: id,
+            username: username,
+            repoId: repoId,
+            repoFullName: repoFullName,
+            botLogin: botLogin,
+            isMuted: isMuted,
+            unreadCount: unreadCount,
+            lastReadAt: lastReadAt,
+            lastMessageAt: lastMessageAt,
+            createdAt: createdAt,
+            rowid: rowid,
+          ),
+          withReferenceMapper: (p0) => p0
+              .map((e) => (
+                    e.readTable<$BotThreadsTable, DbBotThread>(table),
+                    $$BotThreadsTableReferences(db, table, e)
+                  ))
+              .toList(),
+          prefetchHooksCallback: ({botLogin = false, botMessagesRefs = false}) {
+            return PrefetchHooks(
+              db: db,
+              explicitlyWatchedTables: [if (botMessagesRefs) db.botMessages],
+              addJoins: <
+                  T extends TableManagerState<
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic>>(state) {
+                if (botLogin) {
+                  state = state.withJoin(
+                    currentTable: table,
+                    currentColumn: table.botLogin,
+                    referencedTable:
+                        $$BotThreadsTableReferences._botLoginTable(db),
+                    referencedColumn:
+                        $$BotThreadsTableReferences._botLoginTable(db).login,
+                  ) as T;
+                }
+
+                return state;
+              },
+              getPrefetchedDataCallback: (items) async {
+                return [
+                  if (botMessagesRefs)
+                    await $_getPrefetchedDataByColumns<DbBotThread,
+                            $BotThreadsTable, DbBotMessage, $BotMessagesTable>(
+                        currentTable: table,
+                        referencedTable: $$BotThreadsTableReferences
+                            ._botMessagesRefsTable(db),
+                        managerFromTypedResult: (p0) =>
+                            $$BotThreadsTableReferences(db, table, p0)
+                                .botMessagesRefs,
+                        currentColumn: 'id',
+                        referencedColumn: 'thread_id',
+                        typedResults: items)
+                ];
+              },
+            );
+          },
+        ));
+}
+
+typedef $$BotThreadsTableProcessedTableManager = ProcessedTableManager<
+    _$AppDatabase,
+    $BotThreadsTable,
+    DbBotThread,
+    $$BotThreadsTableFilterComposer,
+    $$BotThreadsTableOrderingComposer,
+    $$BotThreadsTableAnnotationComposer,
+    $$BotThreadsTableCreateCompanionBuilder,
+    $$BotThreadsTableUpdateCompanionBuilder,
+    (DbBotThread, $$BotThreadsTableReferences),
+    DbBotThread,
+    PrefetchHooks Function({bool botLogin, bool botMessagesRefs})>;
+typedef $$BotMessagesTableCreateCompanionBuilder = BotMessagesCompanion
+    Function({
+  required String id,
+  required String threadId,
+  required String botLogin,
+  required String repoFullName,
+  required String kind,
+  Value<String?> title,
+  Value<String?> url,
+  Value<int?> number,
+  Value<String?> state,
+  Value<String?> bodyMd,
+  Value<String?> metaJson,
+  Value<String> actionsJson,
+  Value<String?> githubEventId,
+  required int createdAt,
+  Value<int> rowid,
+});
+typedef $$BotMessagesTableUpdateCompanionBuilder = BotMessagesCompanion
+    Function({
+  Value<String> id,
+  Value<String> threadId,
+  Value<String> botLogin,
+  Value<String> repoFullName,
+  Value<String> kind,
+  Value<String?> title,
+  Value<String?> url,
+  Value<int?> number,
+  Value<String?> state,
+  Value<String?> bodyMd,
+  Value<String?> metaJson,
+  Value<String> actionsJson,
+  Value<String?> githubEventId,
+  Value<int> createdAt,
+  Value<int> rowid,
+});
+
+final class $$BotMessagesTableReferences
+    extends BaseReferences<_$AppDatabase, $BotMessagesTable, DbBotMessage> {
+  $$BotMessagesTableReferences(super.$_db, super.$_table, super.$_typedResult);
+
+  static $BotThreadsTable _threadIdTable(_$AppDatabase db) =>
+      db.botThreads.createAlias('bot_messages__thread_id__bot_threads__id');
+
+  $$BotThreadsTableProcessedTableManager get threadId {
+    final $_column = $_itemColumn<String>('thread_id')!;
+
+    final manager = $$BotThreadsTableTableManager($_db, $_db.botThreads)
+        .filter((f) => f.id.sqlEquals($_column));
+    final item = $_typedResult.readTableOrNull(_threadIdTable($_db));
+    if (item == null) return manager;
+    return ProcessedTableManager(
+        manager.$state.copyWith(prefetchedData: [item]));
+  }
+}
+
+class $$BotMessagesTableFilterComposer
+    extends Composer<_$AppDatabase, $BotMessagesTable> {
+  $$BotMessagesTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<String> get id => $composableBuilder(
+      column: $table.id, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get botLogin => $composableBuilder(
+      column: $table.botLogin, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get repoFullName => $composableBuilder(
+      column: $table.repoFullName, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get kind => $composableBuilder(
+      column: $table.kind, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get title => $composableBuilder(
+      column: $table.title, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get url => $composableBuilder(
+      column: $table.url, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<int> get number => $composableBuilder(
+      column: $table.number, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get state => $composableBuilder(
+      column: $table.state, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get bodyMd => $composableBuilder(
+      column: $table.bodyMd, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get metaJson => $composableBuilder(
+      column: $table.metaJson, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get actionsJson => $composableBuilder(
+      column: $table.actionsJson, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get githubEventId => $composableBuilder(
+      column: $table.githubEventId, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<int> get createdAt => $composableBuilder(
+      column: $table.createdAt, builder: (column) => ColumnFilters(column));
+
+  $$BotThreadsTableFilterComposer get threadId {
+    final $$BotThreadsTableFilterComposer composer = $composerBuilder(
+        composer: this,
+        getCurrentColumn: (t) => t.threadId,
+        referencedTable: $db.botThreads,
+        getReferencedColumn: (t) => t.id,
+        builder: (joinBuilder,
+                {$addJoinBuilderToRootComposer,
+                $removeJoinBuilderFromRootComposer}) =>
+            $$BotThreadsTableFilterComposer(
+              $db: $db,
+              $table: $db.botThreads,
+              $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+              joinBuilder: joinBuilder,
+              $removeJoinBuilderFromRootComposer:
+                  $removeJoinBuilderFromRootComposer,
+            ));
+    return composer;
+  }
+}
+
+class $$BotMessagesTableOrderingComposer
+    extends Composer<_$AppDatabase, $BotMessagesTable> {
+  $$BotMessagesTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<String> get id => $composableBuilder(
+      column: $table.id, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get botLogin => $composableBuilder(
+      column: $table.botLogin, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get repoFullName => $composableBuilder(
+      column: $table.repoFullName,
+      builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get kind => $composableBuilder(
+      column: $table.kind, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get title => $composableBuilder(
+      column: $table.title, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get url => $composableBuilder(
+      column: $table.url, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<int> get number => $composableBuilder(
+      column: $table.number, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get state => $composableBuilder(
+      column: $table.state, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get bodyMd => $composableBuilder(
+      column: $table.bodyMd, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get metaJson => $composableBuilder(
+      column: $table.metaJson, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get actionsJson => $composableBuilder(
+      column: $table.actionsJson, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get githubEventId => $composableBuilder(
+      column: $table.githubEventId,
+      builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<int> get createdAt => $composableBuilder(
+      column: $table.createdAt, builder: (column) => ColumnOrderings(column));
+
+  $$BotThreadsTableOrderingComposer get threadId {
+    final $$BotThreadsTableOrderingComposer composer = $composerBuilder(
+        composer: this,
+        getCurrentColumn: (t) => t.threadId,
+        referencedTable: $db.botThreads,
+        getReferencedColumn: (t) => t.id,
+        builder: (joinBuilder,
+                {$addJoinBuilderToRootComposer,
+                $removeJoinBuilderFromRootComposer}) =>
+            $$BotThreadsTableOrderingComposer(
+              $db: $db,
+              $table: $db.botThreads,
+              $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+              joinBuilder: joinBuilder,
+              $removeJoinBuilderFromRootComposer:
+                  $removeJoinBuilderFromRootComposer,
+            ));
+    return composer;
+  }
+}
+
+class $$BotMessagesTableAnnotationComposer
+    extends Composer<_$AppDatabase, $BotMessagesTable> {
+  $$BotMessagesTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<String> get id =>
+      $composableBuilder(column: $table.id, builder: (column) => column);
+
+  GeneratedColumn<String> get botLogin =>
+      $composableBuilder(column: $table.botLogin, builder: (column) => column);
+
+  GeneratedColumn<String> get repoFullName => $composableBuilder(
+      column: $table.repoFullName, builder: (column) => column);
+
+  GeneratedColumn<String> get kind =>
+      $composableBuilder(column: $table.kind, builder: (column) => column);
+
+  GeneratedColumn<String> get title =>
+      $composableBuilder(column: $table.title, builder: (column) => column);
+
+  GeneratedColumn<String> get url =>
+      $composableBuilder(column: $table.url, builder: (column) => column);
+
+  GeneratedColumn<int> get number =>
+      $composableBuilder(column: $table.number, builder: (column) => column);
+
+  GeneratedColumn<String> get state =>
+      $composableBuilder(column: $table.state, builder: (column) => column);
+
+  GeneratedColumn<String> get bodyMd =>
+      $composableBuilder(column: $table.bodyMd, builder: (column) => column);
+
+  GeneratedColumn<String> get metaJson =>
+      $composableBuilder(column: $table.metaJson, builder: (column) => column);
+
+  GeneratedColumn<String> get actionsJson => $composableBuilder(
+      column: $table.actionsJson, builder: (column) => column);
+
+  GeneratedColumn<String> get githubEventId => $composableBuilder(
+      column: $table.githubEventId, builder: (column) => column);
+
+  GeneratedColumn<int> get createdAt =>
+      $composableBuilder(column: $table.createdAt, builder: (column) => column);
+
+  $$BotThreadsTableAnnotationComposer get threadId {
+    final $$BotThreadsTableAnnotationComposer composer = $composerBuilder(
+        composer: this,
+        getCurrentColumn: (t) => t.threadId,
+        referencedTable: $db.botThreads,
+        getReferencedColumn: (t) => t.id,
+        builder: (joinBuilder,
+                {$addJoinBuilderToRootComposer,
+                $removeJoinBuilderFromRootComposer}) =>
+            $$BotThreadsTableAnnotationComposer(
+              $db: $db,
+              $table: $db.botThreads,
+              $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+              joinBuilder: joinBuilder,
+              $removeJoinBuilderFromRootComposer:
+                  $removeJoinBuilderFromRootComposer,
+            ));
+    return composer;
+  }
+}
+
+class $$BotMessagesTableTableManager extends RootTableManager<
+    _$AppDatabase,
+    $BotMessagesTable,
+    DbBotMessage,
+    $$BotMessagesTableFilterComposer,
+    $$BotMessagesTableOrderingComposer,
+    $$BotMessagesTableAnnotationComposer,
+    $$BotMessagesTableCreateCompanionBuilder,
+    $$BotMessagesTableUpdateCompanionBuilder,
+    (DbBotMessage, $$BotMessagesTableReferences),
+    DbBotMessage,
+    PrefetchHooks Function({bool threadId})> {
+  $$BotMessagesTableTableManager(_$AppDatabase db, $BotMessagesTable table)
+      : super(TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$BotMessagesTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$BotMessagesTableOrderingComposer($db: db, $table: table),
+          createComputedFieldComposer: () =>
+              $$BotMessagesTableAnnotationComposer($db: db, $table: table),
+          updateCompanionCallback: ({
+            Value<String> id = const Value.absent(),
+            Value<String> threadId = const Value.absent(),
+            Value<String> botLogin = const Value.absent(),
+            Value<String> repoFullName = const Value.absent(),
+            Value<String> kind = const Value.absent(),
+            Value<String?> title = const Value.absent(),
+            Value<String?> url = const Value.absent(),
+            Value<int?> number = const Value.absent(),
+            Value<String?> state = const Value.absent(),
+            Value<String?> bodyMd = const Value.absent(),
+            Value<String?> metaJson = const Value.absent(),
+            Value<String> actionsJson = const Value.absent(),
+            Value<String?> githubEventId = const Value.absent(),
+            Value<int> createdAt = const Value.absent(),
+            Value<int> rowid = const Value.absent(),
+          }) =>
+              BotMessagesCompanion(
+            id: id,
+            threadId: threadId,
+            botLogin: botLogin,
+            repoFullName: repoFullName,
+            kind: kind,
+            title: title,
+            url: url,
+            number: number,
+            state: state,
+            bodyMd: bodyMd,
+            metaJson: metaJson,
+            actionsJson: actionsJson,
+            githubEventId: githubEventId,
+            createdAt: createdAt,
+            rowid: rowid,
+          ),
+          createCompanionCallback: ({
+            required String id,
+            required String threadId,
+            required String botLogin,
+            required String repoFullName,
+            required String kind,
+            Value<String?> title = const Value.absent(),
+            Value<String?> url = const Value.absent(),
+            Value<int?> number = const Value.absent(),
+            Value<String?> state = const Value.absent(),
+            Value<String?> bodyMd = const Value.absent(),
+            Value<String?> metaJson = const Value.absent(),
+            Value<String> actionsJson = const Value.absent(),
+            Value<String?> githubEventId = const Value.absent(),
+            required int createdAt,
+            Value<int> rowid = const Value.absent(),
+          }) =>
+              BotMessagesCompanion.insert(
+            id: id,
+            threadId: threadId,
+            botLogin: botLogin,
+            repoFullName: repoFullName,
+            kind: kind,
+            title: title,
+            url: url,
+            number: number,
+            state: state,
+            bodyMd: bodyMd,
+            metaJson: metaJson,
+            actionsJson: actionsJson,
+            githubEventId: githubEventId,
+            createdAt: createdAt,
+            rowid: rowid,
+          ),
+          withReferenceMapper: (p0) => p0
+              .map((e) => (
+                    e.readTable<$BotMessagesTable, DbBotMessage>(table),
+                    $$BotMessagesTableReferences(db, table, e)
+                  ))
+              .toList(),
+          prefetchHooksCallback: ({threadId = false}) {
+            return PrefetchHooks(
+              db: db,
+              explicitlyWatchedTables: [],
+              addJoins: <
+                  T extends TableManagerState<
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic>>(state) {
+                if (threadId) {
+                  state = state.withJoin(
+                    currentTable: table,
+                    currentColumn: table.threadId,
+                    referencedTable:
+                        $$BotMessagesTableReferences._threadIdTable(db),
+                    referencedColumn:
+                        $$BotMessagesTableReferences._threadIdTable(db).id,
+                  ) as T;
+                }
+
+                return state;
+              },
+              getPrefetchedDataCallback: (items) async {
+                return [];
+              },
+            );
+          },
+        ));
+}
+
+typedef $$BotMessagesTableProcessedTableManager = ProcessedTableManager<
+    _$AppDatabase,
+    $BotMessagesTable,
+    DbBotMessage,
+    $$BotMessagesTableFilterComposer,
+    $$BotMessagesTableOrderingComposer,
+    $$BotMessagesTableAnnotationComposer,
+    $$BotMessagesTableCreateCompanionBuilder,
+    $$BotMessagesTableUpdateCompanionBuilder,
+    (DbBotMessage, $$BotMessagesTableReferences),
+    DbBotMessage,
+    PrefetchHooks Function({bool threadId})>;
 
 class $AppDatabaseManager {
   final _$AppDatabase _db;
@@ -6399,4 +9316,9 @@ class $AppDatabaseManager {
       $$MentionsTableTableManager(_db, _db.mentions);
   $$PendingMediaQueueTableTableManager get pendingMediaQueue =>
       $$PendingMediaQueueTableTableManager(_db, _db.pendingMediaQueue);
+  $$BotsTableTableManager get bots => $$BotsTableTableManager(_db, _db.bots);
+  $$BotThreadsTableTableManager get botThreads =>
+      $$BotThreadsTableTableManager(_db, _db.botThreads);
+  $$BotMessagesTableTableManager get botMessages =>
+      $$BotMessagesTableTableManager(_db, _db.botMessages);
 }

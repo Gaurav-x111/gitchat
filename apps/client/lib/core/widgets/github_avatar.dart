@@ -40,12 +40,15 @@ class GithubAvatar extends StatelessWidget {
         : (radius * 4).round());
     final primary = (url != null && url!.isNotEmpty) ? url! : usernameUrl;
 
+    final cacheSize = (radius * 4).ceil().clamp(1, 512);
     Widget network(String source, Widget onError) => Image.network(
       source,
       width: radius * 2,
       height: radius * 2,
       fit: BoxFit.cover,
       gaplessPlayback: true,
+      // Decode at display size once; cached raster paints in one frame.
+      cacheWidth: cacheSize,
       errorBuilder: (context, error, stackTrace) => onError,
     );
 

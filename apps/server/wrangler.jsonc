@@ -11,15 +11,18 @@
     {
       "binding": "GITCHAT_D1",
       "database_name": "gitchat-db",
-      "database_id": "a667b6cb-34ff-4517-91a7-385d9b058369"
+      "database_id": "a667b6cb-34ff-4517-91a7-385d9b058369",
+      "migrations_dir": "migrations"
     }
   ],
   "durable_objects": {
     "bindings": [
-      { "name": "CALL_ROOM", "class_name": "CallRoom" }
+      { "name": "CALL_ROOM", "class_name": "CallRoom" },
+      { "name": "USER_HUB", "class_name": "UserHub" }
     ]
   },
   "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["CallRoom"] }
+    { "tag": "v1", "new_sqlite_classes": ["CallRoom"] },
+    { "tag": "v2", "new_sqlite_classes": ["UserHub"] }
   ]
 }

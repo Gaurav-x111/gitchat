@@ -7,15 +7,10 @@ class ChatScreen extends StatelessWidget {
   const ChatScreen({
     super.key,
     required this.username,
-    this.initialCommand = '',
   });
 
   final String username;
-  final String initialCommand;
 
   @override
-  Widget build(BuildContext context) => ChatPane(
-        username: username,
-        initialCommand: initialCommand,
-      );
+  Widget build(BuildContext context) => ChatPane(username: username);
 }

@@ -125,6 +125,13 @@ flutter run --dart-define=API_BASE_URL=https://<your-worker>.workers.dev
 - Cloudflare account with Workers + D1 enabled
 - GitHub OAuth App configured (Authorized redirect: `https://<your-worker>.workers.dev/auth/github/callback`)
 
+### GitHub Bots
+
+Messages → **Bots** mirrors live Dependabot / Copilot / GitHub Actions /
+Renovate activity (webhook-bridged, **not** E2EE P2P chats) and sends real
+commands back to GitHub. Setup, secrets, and the manual GitHub App
+checklist: [`docs/GITHUB_BOTS.md`](docs/GITHUB_BOTS.md).
+
 <br/>
 
 ---

@@ -10,9 +10,13 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/github_avatar.dart';
 import '../../../core/widgets/github_token_dialog.dart';
 import '../../di/providers.dart';
+import '../../bots/bot_providers.dart';
+import '../../bots/widgets/bot_thread_tile.dart';
+import '../../chat/chat_prefs.dart';
+import '../../profile/widgets/chat_status_sheet.dart';
 import '../../profile/widgets/user_profile_sheet.dart';
 
-enum MessageFilter { all, inbox, following, groups }
+enum MessageFilter { all, inbox, bots, following, groups }
 
 class MessagesScreen extends ConsumerStatefulWidget {
   const MessagesScreen({super.key});
@@ -21,7 +25,8 @@ class MessagesScreen extends ConsumerStatefulWidget {
   ConsumerState<MessagesScreen> createState() => _MessagesScreenState();
 }
 
-class _MessagesScreenState extends ConsumerState<MessagesScreen> {
+class _MessagesScreenState extends ConsumerState<MessagesScreen>
+    with WidgetsBindingObserver {
   MessageFilter _filter = MessageFilter.all;
   final TextEditingController _searchController = TextEditingController();
   Timer? _searchDebounce;
@@ -33,11 +38,26 @@ class _MessagesScreenState extends ConsumerState<MessagesScreen> {
       _filter == MessageFilter.all || _filter == MessageFilter.groups;
   bool get _showFollowing =>
       _filter == MessageFilter.all || _filter == MessageFilter.following;
+  bool get _showBots =>
+      _filter == MessageFilter.all || _filter == MessageFilter.bots;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _searchController.addListener(_onSearchChanged);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (state == AppLifecycleState.resumed) {
+      // Back in foreground: pull fresh bot threads (socket may have missed
+      // events while backgrounded) without a manual refresh.
+      unawaited(
+        ref.read(botThreadsProvider.notifier).refresh().catchError((_) {}),
+      );
+    }
   }
 
   void _onSearchChanged() {
@@ -53,6 +73,7 @@ class _MessagesScreenState extends ConsumerState<MessagesScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _searchDebounce?.cancel();
     _searchController.removeListener(_onSearchChanged);
     _searchController.dispose();
@@ -96,12 +117,6 @@ class _MessagesScreenState extends ConsumerState<MessagesScreen> {
 
   void _openDm(String username) {
     context.go('/messages/dm/${Uri.encodeComponent(username)}');
-  }
-
-  void _openBotChat(String command) {
-    context.go(
-      '/messages/chat/github?command=${Uri.encodeComponent(command)}',
-    );
   }
 
   Future<void> _createGroup() async {
@@ -166,13 +181,30 @@ class _MessagesScreenState extends ConsumerState<MessagesScreen> {
         elevation: 0,
         title: const Text('Messages'),
         actions: [
+          IconButton(
+            tooltip: 'Set chat status',
+            icon: const Icon(Icons.emoji_emotions_outlined),
+            onPressed: username.isEmpty
+                ? null
+                : () => showChatStatusSheet(context, ref, username),
+          ),
           Padding(
             padding: const EdgeInsets.only(right: AppSpacing.md),
-            child: GithubAvatar(
-              username: username,
-              url: auth.user?.avatarUrl,
-              radius: 16,
-              backgroundColor: colors.bgElevated,
+            child: Semantics(
+              button: true,
+              label: 'Open your profile',
+              child: InkWell(
+                borderRadius: BorderRadius.circular(999),
+                onTap: username.isEmpty
+                    ? null
+                    : () => showUserProfile(context, ref, username),
+                child: GithubAvatar(
+                  username: username,
+                  url: auth.user?.avatarUrl,
+                  radius: 16,
+                  backgroundColor: colors.bgElevated,
+                ),
+              ),
             ),
           ),
         ],
@@ -182,7 +214,17 @@ class _MessagesScreenState extends ConsumerState<MessagesScreen> {
           _FilterChips(
             colors: colors,
             selected: _filter,
-            onSelected: (filter) => setState(() => _filter = filter),
+            onSelected: (filter) {
+              setState(() => _filter = filter);
+              if (filter == MessageFilter.bots) {
+                unawaited(
+                  ref
+                      .read(botThreadsProvider.notifier)
+                      .refresh()
+                      .catchError((_) {}),
+                );
+              }
+            },
           ),
           Divider(height: 1, color: colors.borderSubtle),
           Padding(
@@ -196,8 +238,13 @@ class _MessagesScreenState extends ConsumerState<MessagesScreen> {
             child: ListView(
               padding: const EdgeInsets.all(AppSpacing.md),
               children: [
-                _BotCard(colors: colors, onOpen: _openBotChat),
-                const SizedBox(height: AppSpacing.lg),
+                if (_showBots) ...[
+                  BotsSection(
+                    colors: colors,
+                    autoExpand: _filter == MessageFilter.bots,
+                  ),
+                  const SizedBox(height: AppSpacing.lg),
+                ],
                 if (_showInbox || _showGroups) ...[
                   _SectionHeader(
                     title: 'Inbox & Groups',
@@ -241,8 +288,11 @@ class _MessagesScreenState extends ConsumerState<MessagesScreen> {
                             ),
                           ];
                         }
+                        final pinned = ref.watch(pinnedChatsProvider);
+                        final sorted = sortPinnedFirst<ConversationSummary>(
+                            visible, (i) => i.username, pinned);
                         return [
-                          for (final item in visible)
+                          for (final item in sorted)
                             _ConversationTile(
                               item: item,
                               colors: colors,
@@ -480,100 +530,10 @@ class _FilterChips extends StatelessWidget {
   static String _filterLabel(MessageFilter filter) => switch (filter) {
         MessageFilter.all => 'All',
         MessageFilter.inbox => 'Inbox',
+        MessageFilter.bots => 'Bots',
         MessageFilter.following => 'Following',
         MessageFilter.groups => 'Groups',
       };
-}
-
-class _BotCard extends StatelessWidget {
-  const _BotCard({required this.colors, required this.onOpen});
-
-  final AppColors colors;
-  final ValueChanged<String> onOpen;
-
-  @override
-  Widget build(BuildContext context) => Card(
-        color: colors.bgSurface,
-        elevation: 0,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
-          side: BorderSide(color: colors.borderSubtle),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.all(AppSpacing.md),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: CircleAvatar(
-                  backgroundColor: colors.bgElevated,
-                  child: Icon(Icons.smart_toy, color: colors.accentPurple),
-                ),
-                title: Text(
-                  '@github',
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: colors.textPrimary,
-                  ),
-                ),
-                subtitle: Text(
-                  'Repo & GitHub Actions Bot · /repos /workflows /prs',
-                  style: TextStyle(fontSize: 11, color: colors.textSecondary),
-                ),
-                trailing: Icon(Icons.chevron_right, color: colors.textSecondary),
-                onTap: () => onOpen('/help'),
-              ),
-              const SizedBox(height: AppSpacing.sm),
-              Wrap(
-                spacing: AppSpacing.sm,
-                children: [
-                  for (final command in const <String>[
-                    '/repos',
-                    '/workflows',
-                    '/prs',
-                    '/issues',
-                    '/help',
-                  ])
-                  _CommandChip(
-                    label: command,
-                    colors: colors,
-                    onTap: () => onOpen(command),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      );
-}
-
-class _CommandChip extends StatelessWidget {
-  const _CommandChip({
-    required this.label,
-    required this.colors,
-    required this.onTap,
-  });
-
-  final String label;
-  final AppColors colors;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) => ActionChip(
-        label: Text(
-          label,
-          style: TextStyle(
-            fontFamily: 'JetBrains Mono',
-            fontSize: 11,
-            color: colors.accentBlue,
-          ),
-        ),
-        backgroundColor: colors.bgElevated,
-        side: BorderSide(color: colors.borderSubtle),
-        onPressed: onTap,
-      );
 }
 
 class _SectionHeader extends StatelessWidget {
@@ -704,7 +664,23 @@ class _ConversationTile extends ConsumerWidget {
   final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) => ListTile(
+  Widget build(BuildContext context, WidgetRef ref) {
+    final pinnedSet = ref.watch(pinnedChatsProvider);
+    final isPinned = isPinnedChat(pinnedSet, item.username);
+    final peerStatus =
+        ref.watch(peerChatStatusProvider(item.username)).valueOrNull;
+    final statusBadge = peerStatus?.badgeText ?? '';
+    return GestureDetector(
+      onLongPress: () async {
+        await ref.read(pinnedChatsProvider.notifier).toggle(item.username);
+        if (!context.mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(isPinned
+              ? 'Unpinned @${item.username}'
+              : 'Pinned @${item.username} 📍'),
+        ));
+      },
+      child: ListTile(
         contentPadding: const EdgeInsets.symmetric(
           horizontal: AppSpacing.xs,
           vertical: AppSpacing.xs,
@@ -729,16 +705,30 @@ class _ConversationTile extends ConsumerWidget {
           ),
         ),
         subtitle: Text(
-          item.lastMessage.isEmpty ? 'No messages yet' : item.lastMessage,
+          [
+            item.lastMessage.isEmpty ? 'No messages yet' : item.lastMessage,
+            if (statusBadge.isNotEmpty) statusBadge,
+          ].join('  ·  '),
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(fontSize: 11, color: colors.textSecondary),
         ),
-        trailing: item.unreadCount > 0
-            ? Badge(label: Text('${item.unreadCount}'))
-            : Icon(Icons.chevron_right, color: colors.textSecondary),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (isPinned) ...[
+              const Icon(Icons.push_pin, size: 14),
+              const SizedBox(width: 4),
+            ],
+            item.unreadCount > 0
+                ? Badge(label: Text('${item.unreadCount}'))
+                : Icon(Icons.chevron_right, color: colors.textSecondary),
+          ],
+        ),
         onTap: onTap,
-      );
+      ),
+    );
+  }
 }
 
 class _GroupTile extends StatelessWidget {

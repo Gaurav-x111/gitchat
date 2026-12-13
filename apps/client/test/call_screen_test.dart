@@ -1,19 +1,27 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gitchat/features/call/screens/call_screen.dart';
+import 'package:gitchat/features/di/providers.dart';
+
+Widget _scoped(Widget child) => ProviderScope(
+      overrides: [
+        githubFollowingProvider
+            .overrideWith((ref) async* { yield const <FollowingUser>[]; }),
+      ],
+      child: MaterialApp(home: child),
+    );
 
 void main() {
   testWidgets('Video call renders with camera controls',
       (WidgetTester tester) async {
     await tester.pumpWidget(
-      const MaterialApp(
-        home: CallScreen(
+      _scoped(const CallScreen(
           username: 'testuser',
           roomId: 'test-room-123',
           jwtToken: 'fake-jwt-token',
           video: true,
-        ),
-      ),
+        )),
     );
 
     expect(find.byType(CallScreen), findsOneWidget);
@@ -28,13 +36,11 @@ void main() {
   testWidgets('Audio call has no camera control or video preview',
       (WidgetTester tester) async {
     await tester.pumpWidget(
-      const MaterialApp(
-        home: CallScreen(
+      _scoped(const CallScreen(
           username: 'testuser',
           roomId: 'test-room-123',
           jwtToken: 'fake-jwt-token',
-        ),
-      ),
+        )),
     );
 
     expect(find.text('Mute'), findsOneWidget);
@@ -46,18 +52,13 @@ void main() {
   testWidgets('Call screen bottom buttons are tappable',
       (WidgetTester tester) async {
     await tester.pumpWidget(
-      const MaterialApp(
-        home: CallScreen(
+      _scoped(const CallScreen(
           username: 'user1',
           roomId: 'room1',
           jwtToken: 'token',
           video: true,
-        ),
-      ),
+        )),
     );
-
-    await tester.tap(find.text('End call'));
-    await tester.pump(const Duration(milliseconds: 100));
 
     await tester.tap(find.text('Mute'));
     await tester.pump(const Duration(milliseconds: 100));
@@ -66,7 +67,15 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
 
     await tester.tap(find.text('Add person'));
+    await tester.pumpAndSettle();
+    // Dismiss the add-person sheet via its barrier.
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('End call'));
     await tester.pump(const Duration(milliseconds: 100));
+    // Let the bounded async teardown timer fire so no timers leak.
+    await tester.pump(const Duration(seconds: 4));
 
     expect(true, isTrue);
   });

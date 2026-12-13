@@ -1,9 +1,12 @@
 // apps/client/lib/core/widgets/adaptive_shell.dart
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
+import '../../features/bots/bot_providers.dart';
 import '../../features/di/providers.dart';
 import '../../features/profile/widgets/user_profile_sheet.dart';
 import '../theme/app_spacing.dart';
@@ -11,18 +14,18 @@ import 'github_avatar.dart';
 import '../theme/app_theme.dart';
 
 class _Destination {
-  const _Destination(this.label, this.route, this.icon);
+  const _Destination(this.label, this.icon);
   final String label;
-  final String route;
   final IconData icon;
 }
 
+/// Order must match the StatefulShellBranch order in app_router.dart.
 const _destinations = [
-  _Destination('Messages', '/messages', Icons.chat_bubble_outline),
-  _Destination('My Code', '/code', Icons.code),
-  _Destination('Explore', '/explore', Icons.explore_outlined),
-  _Destination('Notifications', '/notifications', Icons.notifications_outlined),
-  _Destination('Settings', '/settings', Icons.settings_outlined),
+  _Destination('Messages', Icons.chat_bubble_outline),
+  _Destination('My Code', Icons.code),
+  _Destination('Explore', Icons.explore_outlined),
+  _Destination('Notifications', Icons.notifications_outlined),
+  _Destination('Settings', Icons.settings_outlined),
 ];
 
 /// Fluid three-breakpoint shell. The navigation never overlaps content.
@@ -31,8 +34,45 @@ class AdaptiveShell extends ConsumerWidget {
 
   final StatefulNavigationShell navigationShell;
 
+  static String? _hydratedForUser;
+
+  /// Fire all tab data providers concurrently once the shell mounts
+  /// (auth is already restored synchronously from the cached token in
+  /// AuthNotifier._restore, so nothing waits on /auth/me). Each future
+  /// swallows its own errors; tab screens still refresh on visit.
+  void _hydrateStartup(WidgetRef ref) {
+    final username = ref.read(authNotifierProvider).user?.username;
+    if (username == null || username.isEmpty) return;
+    if (_hydratedForUser == username) return;
+    _hydratedForUser = username;
+    Future<void> guard(Future<void> Function() run) async {
+      try {
+        await run();
+      } on Object catch (_) {
+        // Best-effort hydration; screens show their own error/retry.
+      }
+    }
+
+    unawaited(Future.wait([
+      guard(() async {
+        ref.read(conversationsProvider);
+      }),
+      guard(() => ref.read(botThreadsProvider.notifier).refresh()),
+      guard(() async {
+        ref.read(githubFollowingProvider);
+      }),
+      guard(() async {
+        ref.read(githubRepositoriesProvider(username));
+      }),
+      guard(() async {
+        ref.read(exploreFeedNotifierProvider);
+      }),
+    ]));
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    _hydrateStartup(ref);
     final width = MediaQuery.sizeOf(context).width;
     final colors = Theme.of(context).brightness == Brightness.dark
         ? AppColors.dark
@@ -348,23 +388,17 @@ Padding(
   }
 
   void _go(BuildContext context, int index) {
-    if (index >= 0 && index < _destinations.length) {
-      context.go(_destinations[index].route);
-    }
+    if (index < 0 || index >= _destinations.length) return;
+    // Switch branches via the shell (preserves each branch's stack in the
+    // IndexedStack). context.go() here declaratively tore down the current
+    // branch navigator while imperative routes (post detail, bottom sheets)
+    // were still on it, tripping Navigator's duplicate-Page-key assertion.
+    // Re-tapping the active tab resets that branch to its root.
+    navigationShell.goBranch(
+      index,
+      initialLocation: index == navigationShell.currentIndex,
+    );
   }
 
-  int _selectedIndex(BuildContext context) {
-    final location = GoRouterState.of(context).uri.toString();
-    if (location.startsWith('/messages') ||
-        location.startsWith('/chat') ||
-        location.startsWith('/group') ||
-        location.startsWith('/call')) {
-      return 0;
-    }
-    if (location.startsWith('/code')) return 1;
-    if (location.startsWith('/explore')) return 2;
-    if (location.startsWith('/notifications')) return 3;
-    if (location.startsWith('/settings')) return 4;
-    return 0;
-  }
+  int _selectedIndex(BuildContext context) => navigationShell.currentIndex;
 }

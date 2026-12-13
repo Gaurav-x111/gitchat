@@ -12,20 +12,33 @@ class DioClient {
     Dio? dio,
     String? token,
     String? username,
+    this.tokenResolver,
+    this.usernameResolver,
   })  : _dio = dio ?? Dio(),
         _token = token,
         _username = username {
     _dio.options
       ..baseUrl = baseUrl
       ..connectTimeout = const Duration(seconds: 10)
-      ..receiveTimeout = const Duration(seconds: 15)
+      // 30s tolerates mobile jitter + Worker cold starts (comment POST
+      // previously surfaced spurious 15s receiveTimeouts).
+      ..sendTimeout = const Duration(seconds: 30)
+      ..receiveTimeout = const Duration(seconds: 30)
       ..headers = {'Content-Type': 'application/json'};
 
     _dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) {
-          final token = _token;
-          final username = _username;
+          // Prefer the AuthNotifier-managed in-memory credentials; fall
+          // back to the persisted session resolvers so Explore (and every
+          // other) mutation never goes out without the Bearer JWT just
+          // because AuthNotifier has not run yet.
+          final token = (_token?.isNotEmpty ?? false)
+              ? _token
+              : tokenResolver?.call();
+          final username = (_username?.isNotEmpty ?? false)
+              ? _username
+              : usernameResolver?.call();
           if (token != null && token.isNotEmpty) {
             options.headers['Authorization'] = 'Bearer $token';
           } else {
@@ -38,14 +51,35 @@ class DioClient {
           }
           handler.next(options);
         },
+        onError: (error, handler) {
+          // Expired/mismatched JWT: let the session owner clear the stale
+          // token and route to sign-in instead of surfacing raw 401 walls.
+          // Login-exchange routes are exempt (no session exists yet).
+          final path = error.requestOptions.path;
+          final isLoginRoute =
+              path.contains('/auth/github') || path.contains('/auth/dev');
+          if (error.response?.statusCode == 401 && !isLoginRoute) {
+            onUnauthorized?.call();
+          }
+          handler.next(error);
+        },
       ),
     );
   }
+
+  /// Invoked when gitchat-server answers 401 to an authenticated request.
+  /// Wired by AuthNotifier to expire the local session.
+  void Function()? onUnauthorized;
 
   final String baseUrl;
   final Dio _dio;
   String? _token;
   String? _username;
+
+  /// Last-resort session lookup (persisted JWT), consulted on every
+  /// request when no in-memory token is set.
+  final String? Function()? tokenResolver;
+  final String? Function()? usernameResolver;
 
   Dio get raw => _dio;
 
@@ -70,6 +104,9 @@ class DioClient {
   Future<Response<T>> put<T>(String path, {Object? data}) =>
       _dio.put<T>(path, data: data);
 
+  Future<Response<T>> patch<T>(String path, {Object? data}) =>
+      _dio.patch<T>(path, data: data);
+
   Future<Response<T>> delete<T>(String path, {Object? data}) =>
       _dio.delete<T>(path, data: data);
 
@@ -88,6 +125,16 @@ String describeApiError(Object error) {
         return 'Cannot reach the server at ${error.requestOptions.baseUrl}.';
       case DioExceptionType.badResponse:
         final status = error.response?.statusCode;
+        if (status == 401) {
+          return 'Session expired — please sign in again';
+        }
+        final data = error.response?.data;
+        if (data is Map) {
+          final serverMessage = data['error'] ?? data['message'];
+          if (serverMessage is String && serverMessage.isNotEmpty) {
+            return serverMessage;
+          }
+        }
         return 'Server error${status == null ? '' : ' ($status)'}.';
       default:
         return error.message ?? 'Something went wrong.';

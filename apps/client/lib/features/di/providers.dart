@@ -1,4 +1,5 @@
 // apps/client/lib/features/di/providers.dart
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
@@ -26,7 +27,27 @@ final sharedPreferencesProvider = Provider<SharedPreferences>((ref) {
 // ── HTTP client ────────────────────────────────────────────────────────
 
 final dioClientProvider = Provider<DioClient>((ref) {
-  return DioClient(baseUrl: AppConfig.apiBaseUrl);
+  // Persisted-session fallbacks, consulted per request when AuthNotifier
+  // has not (yet) pushed in-memory credentials into the client. This is
+  // what guarantees Explore mutations always carry the Bearer JWT.
+  String? persisted(String key) {
+    try {
+      final prefs = ref.read(sharedPreferencesProvider);
+      // Presence of a stored access_token is sufficient: gating on
+      // auth_kind=='github' dropped the JWT for dev-token sessions and
+      // every Explore mutation then went out unauthenticated (401).
+      final value = prefs.getString(key)?.trim();
+      return (value == null || value.isEmpty) ? null : value;
+    } on Object catch (_) {
+      return null;
+    }
+  }
+
+  return DioClient(
+    baseUrl: AppConfig.apiBaseUrl,
+    tokenResolver: () => persisted('access_token'),
+    usernameResolver: () => persisted('username'),
+  );
 });
 
 /// OAuth access token returned by the Worker during /auth/github exchange.
@@ -34,11 +55,13 @@ final dioClientProvider = Provider<DioClient>((ref) {
 /// `githubApiDioProvider` for every `api.github.com` request, raising the
 /// public rate limit from 60/hr to 5,000/hr.
 final githubAccessTokenProvider = Provider<String?>((ref) {
-  final value = ref
-      .watch(sharedPreferencesProvider)
-      .getString('github_access_token')
-      ?.trim();
-  return (value == null || value.isEmpty) ? null : value;
+  final prefs = ref.watch(sharedPreferencesProvider);
+  // Hydrated OAuth token (from GET /auth/me) wins; manual PAT is fallback.
+  for (final key in const <String>['github_access_token', 'github_backup_token']) {
+    final value = prefs.getString(key)?.trim();
+    if (value != null && value.isNotEmpty) return value;
+  }
+  return null;
 });
 
 /// Authenticated Dio client that automatically attaches
@@ -47,17 +70,47 @@ final githubAccessTokenProvider = Provider<String?>((ref) {
 /// When no token is present it falls back to the unauthenticated client
 /// (same options as before, without the Bearer header).
 final githubApiDioProvider = Provider<Dio>((ref) {
-  final token = ref.watch(githubAccessTokenProvider);
   final dio = Dio(BaseOptions(
     baseUrl: 'https://api.github.com',
     connectTimeout: const Duration(seconds: 10),
     receiveTimeout: const Duration(seconds: 15),
-    headers: {
+    headers: const <String, String>{
       'User-Agent': 'GitChat',
       'Accept': 'application/vnd.github+json',
-      if (token != null && token.isNotEmpty) 'Authorization': 'Bearer $token',
+      'X-GitHub-Api-Version': '2022-11-28',
     },
   ));
+  // Resolve the signed-in user's GitHub token per request so a token
+  // hydrated after startup (GET /auth/me) or a newly saved PAT applies
+  // immediately, without rebuilding every consumer's Dio.
+  dio.interceptors.add(
+    InterceptorsWrapper(
+      onRequest: (options, handler) {
+        try {
+          final prefs = ref.read(sharedPreferencesProvider);
+          String? token;
+          for (final key in const <String>[
+            'github_access_token',
+            'github_backup_token',
+          ]) {
+            final value = prefs.getString(key)?.trim();
+            if (value != null && value.isNotEmpty) {
+              token = value;
+              break;
+            }
+          }
+          if (token != null) {
+            options.headers['Authorization'] = 'Bearer $token';
+          }
+          options.headers['Accept'] = 'application/vnd.github+json';
+          options.headers['X-GitHub-Api-Version'] = '2022-11-28';
+        } on Object catch (_) {
+          // Never let token resolution break a request.
+        }
+        handler.next(options);
+      },
+    ),
+  );
   return dio;
 });
 
@@ -117,7 +170,41 @@ class AuthState {
 class AuthNotifier extends StateNotifier<AuthState> {
   AuthNotifier(this._authService, this._prefs, this._client)
       : super(const AuthState(status: AuthStatus.loading)) {
+    // Single wiring point: any 401 from gitchat-server expires the local
+    // session (see DioClient.onUnauthorized) instead of raw error walls.
+    _client.onUnauthorized = () => unawaited(expireSession());
     _restore();
+  }
+
+  bool _expireInFlight = false;
+
+  /// Clears the persisted JWT session after a server 401 (expired token /
+  /// rotated JWT secret) and surfaces a sign-in prompt. Idempotent and a
+  /// no-op when already signed out, so concurrent 401s fire it once.
+  Future<void> expireSession() async {
+    if (_expireInFlight || state.status != AuthStatus.authenticated) return;
+    _expireInFlight = true;
+    try {
+      for (final key in <String>[
+        _tokenKey,
+        _usernameKey,
+        _avatarKey,
+        _kindKey,
+        _githubIdKey,
+        _nodeIdKey,
+        _publicKeyKey,
+        _mlkemKey,
+      ]) {
+        await _prefs.remove(key);
+      }
+      _client.setCredentials();
+      state = const AuthState(
+        status: AuthStatus.unauthenticated,
+        error: 'Session expired — please sign in with GitHub again',
+      );
+    } finally {
+      _expireInFlight = false;
+    }
   }
 
   final AuthService _authService;
@@ -159,6 +246,37 @@ class AuthNotifier extends StateNotifier<AuthState> {
       accessToken: token,
       user: user,
     );
+    unawaited(_hydrateGitHubToken());
+  }
+
+  /// Fetches the user's stored GitHub OAuth token from the Worker
+  /// (GET /auth/me, JWT-authenticated) and persists it locally so direct
+  /// api.github.com calls are authenticated even on cold start. Best
+  /// effort: failures leave any existing PAT/hydrated token untouched.
+  Future<void> _hydrateGitHubToken() async {
+    try {
+      final response = await _client.get<Map<String, dynamic>>('/auth/me');
+      final token =
+          (response.data?['github_access_token'] as String?)?.trim();
+      if (token != null && token.isNotEmpty) {
+        await _prefs.setString('github_access_token', token);
+      }
+      // Hydrate our own Chat Status (separate from GitHub profile status).
+      final chatStatus = response.data?['chat_status'];
+      final me = state.user?.username ?? '';
+      if (chatStatus is Map && me.isNotEmpty) {
+        await _prefs.setString(
+          'chat_status_${me.toLowerCase()}',
+          jsonEncode(<String, dynamic>{
+            'preset': chatStatus['preset'] ?? 'available',
+            'emoji': chatStatus['emoji'] ?? '',
+            'text': chatStatus['text'] ?? '',
+          }),
+        );
+      }
+    } on Object catch (_) {
+      // Offline or missing token: PAT fallback still applies.
+    }
   }
 
   Future<void> signInWithGitHub() async {
@@ -175,6 +293,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
         user: result.user,
         accessToken: result.token,
       );
+      unawaited(_hydrateGitHubToken());
     } on Object catch (e) {
       _client.setCredentials();
       state = state.copyWith(
@@ -224,6 +343,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
       _publicKeyKey,
       _mlkemKey,
       'github_backup_token',
+      'github_access_token',
       'oauth_state',
     ]) {
       await _prefs.remove(key);
@@ -370,16 +490,46 @@ class ExplorePost {
     required this.authorUsername,
     required this.content,
     required this.createdAt,
+    this.authorId,
     this.imageUrl,
     this.gifUrl,
     this.linkMeta,
     this.likesCount = 0,
     this.commentsCount = 0,
     this.isLiked = false,
+    this.savedByMe = false,
   });
 
   final String id;
+  final String? authorId;
   final String authorUsername;
+
+  /// GitHub login of the author (server alias of [authorUsername]).
+  String get authorLogin => authorUsername;
+
+  /// True when [login]/[userId] identify this post's author. Login is
+  /// compared case-insensitively; id must match exactly.
+  bool isAuthoredBy({String? userId, String? login}) {
+    if (userId != null &&
+        userId.isNotEmpty &&
+        userId != '0' &&
+        authorId != null &&
+        authorId == userId) {
+      return true;
+    }
+    if (login != null &&
+        login.isNotEmpty &&
+        authorUsername.toLowerCase() == login.toLowerCase()) {
+      return true;
+    }
+    // Legacy rows may carry the login in author_id.
+    if (login != null &&
+        login.isNotEmpty &&
+        (authorId ?? '').toLowerCase() == login.toLowerCase()) {
+      return true;
+    }
+    return false;
+  }
   final String content;
   final DateTime createdAt;
   final String? imageUrl;
@@ -388,27 +538,47 @@ class ExplorePost {
   final int likesCount;
   final int commentsCount;
   final bool isLiked;
+  final bool savedByMe;
 
-  factory ExplorePost.fromJson(Map<String, dynamic> json) => ExplorePost(
+  factory ExplorePost.fromJson(Map<String, dynamic> json) {
+    final mediaType = json['media_type'] as String?;
+    final mediaUrl = (json['media_url'] as String?) ??
+        (json['image_url'] as String?) ??
+        (json['gif_url'] as String?);
+    return ExplorePost(
         id: json['id'] as String? ?? '',
+        authorId: (json['author_id'] ?? json['authorId'])?.toString(),
         authorUsername: json['author_username'] as String? ??
             json['authorUsername'] as String? ??
             json['username'] as String? ??
             '',
         content: json['content'] as String? ?? json['body'] as String? ?? '',
-        imageUrl: json['image_url'] as String?,
-        gifUrl: json['gif_url'] as String?,
+        imageUrl: json['image_url'] as String? ??
+            (mediaType == 'photo' ? mediaUrl : null),
+        gifUrl: json['gif_url'] as String? ??
+            (mediaType == 'gif' ? mediaUrl : null),
         linkMeta: json['link_meta'] != null
             ? LinkMeta.fromJson(
                 (json['link_meta'] as Map).cast<String, dynamic>())
-            : null,
-        likesCount: json['likes_count'] as int? ?? 0,
-        commentsCount: json['comments_count'] as int? ?? 0,
-        isLiked: json['is_liked'] as bool? ?? false,
+            : json['link_json'] is Map
+                ? LinkMeta.fromJson(
+                    (json['link_json'] as Map).cast<String, dynamic>())
+                : (json['link_url'] is String &&
+                        (json['link_url'] as String).isNotEmpty)
+                    ? LinkMeta(
+                        url: json['link_url'] as String,
+                        title: json['link_url'] as String,
+                      )
+                    : null,
+        likesCount: _asInt(json['likes_count'] ?? json['like_count']),
+        commentsCount: _asInt(json['comments_count'] ?? json['comment_count']),
+        isLiked: (json['is_liked'] ?? json['liked_by_me'] ?? json['liked']) == true,
+        savedByMe: (json['saved_by_me'] ?? json['savedByMe']) == true,
         createdAt: _parseCreatedAt(
           json['created_at'] ?? json['createdAt'] ?? json['createdAt'],
         ),
       );
+  }
 
   static DateTime _parseCreatedAt(dynamic value) {
     if (value == null) return DateTime.now();
@@ -434,9 +604,11 @@ class ExplorePost {
     int? likesCount,
     int? commentsCount,
     bool? isLiked,
+    bool? savedByMe,
   }) =>
       ExplorePost(
         id: id,
+        authorId: authorId,
         authorUsername: authorUsername,
         content: content,
         createdAt: createdAt,
@@ -446,10 +618,12 @@ class ExplorePost {
         likesCount: likesCount ?? this.likesCount,
         commentsCount: commentsCount ?? this.commentsCount,
         isLiked: isLiked ?? this.isLiked,
+        savedByMe: savedByMe ?? this.savedByMe,
       );
 
   Map<String, dynamic> toJson() => {
         'id': id,
+        if (authorId != null) 'author_id': authorId,
         'author_username': authorUsername,
         'content': content,
         'created_at': createdAt.toIso8601String(),
@@ -459,6 +633,7 @@ class ExplorePost {
         'likes_count': likesCount,
         'comments_count': commentsCount,
         'is_liked': isLiked,
+        'saved_by_me': savedByMe,
       };
 }
 
@@ -480,8 +655,10 @@ class PostComment {
   factory PostComment.fromJson(Map<String, dynamic> json) => PostComment(
         id: json['id'] as String? ?? '',
         postId: json['post_id'] as String? ?? '',
-        authorUsername: json['author_username'] as String? ?? '',
-        content: json['content'] as String? ?? '',
+        authorUsername: json['author_username'] as String? ??
+            json['authorUsername'] as String? ??
+            '',
+        content: json['content'] as String? ?? json['body'] as String? ?? '',
         createdAt: ExplorePost._parseCreatedAt(
             json['created_at'] ?? json['createdAt']),
       );
@@ -520,8 +697,13 @@ class ExploreFeedState {
 }
 
 class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
+  // Cache-first: seed from the persisted snapshot so Explore renders
+  // posts on frame 1 with no spinner, then refresh silently.
   ExploreFeedNotifier(this._client, this._ref)
-      : super(const ExploreFeedState()) {
+      : super(ExploreFeedState(
+          posts: _mergePosts(
+              _readPosts(_ref.read(sharedPreferencesProvider))),
+        )) {
     fetchFeed();
   }
 
@@ -538,8 +720,8 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
   String get _username =>
       _ref.read(authNotifierProvider).user?.username ?? 'devuser';
 
-  List<ExplorePost> _readLocalPosts() {
-    final raw = _ref.read(sharedPreferencesProvider).getString(_localPostsKey);
+  static List<ExplorePost> _readPosts(SharedPreferences prefs) {
+    final raw = prefs.getString(_localPostsKey);
     if (raw == null || raw.isEmpty) return const <ExplorePost>[];
     try {
       final decoded = jsonDecode(raw);
@@ -554,6 +736,9 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
     }
   }
 
+  List<ExplorePost> _readLocalPosts() =>
+      _readPosts(_ref.read(sharedPreferencesProvider));
+
   Future<void> _persistLocalPosts(List<ExplorePost> posts) async {
     await _ref.read(sharedPreferencesProvider).setString(
           _localPostsKey,
@@ -561,7 +746,7 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
         );
   }
 
-  List<ExplorePost> _mergePosts(Iterable<ExplorePost> posts) {
+  static List<ExplorePost> _mergePosts(Iterable<ExplorePost> posts) {
     final seen = <String>{};
     final merged = <ExplorePost>[];
     for (final post in posts) {
@@ -574,7 +759,11 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
 
   Future<void> fetchFeed({bool refresh = false}) async {
     if (state.isLoading) return;
-    state = state.copyWith(isLoading: true, clearError: true);
+    // Silent refresh when cached posts are already on screen; only show
+    // the loading state on a genuinely empty first load.
+    if (state.posts.isEmpty) {
+      state = state.copyWith(isLoading: true, clearError: true);
+    }
     try {
       final response = await _client.get<Map<String, dynamic>>(
         '/explore/posts',
@@ -586,13 +775,17 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
           .map((e) => ExplorePost.fromJson(e.cast<String, dynamic>()))
           .toList();
       final localPosts = _readLocalPosts();
+      final merged = refresh
+          ? _mergePosts([...localPosts, ...posts])
+          : _mergePosts([...localPosts, ...state.posts, ...posts]);
       state = state.copyWith(
-        posts: refresh
-            ? _mergePosts([...localPosts, ...posts])
-            : _mergePosts([...localPosts, ...state.posts, ...posts]),
+        posts: merged,
         isLoading: false,
         hasMore: posts.length >= 20,
       );
+      // Persist snapshot for instant cache-first render next launch.
+      unawaited(_persistLocalPosts(merged));
+      unawaited(_persistSavedIds());
     } on Object catch (e) {
       final localPosts = _readLocalPosts();
       state = state.copyWith(
@@ -631,6 +824,7 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
                 if (link.description != null) 'description': link.description,
                 if (link.imageUrl != null) 'image': link.imageUrl,
               },
+        if (link != null) 'link_url': link.url,
       });
       final raw = (response.data?['post'] as Map?)?.cast<String, dynamic>();
       if (raw == null) {
@@ -678,7 +872,7 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
         '/explore/posts/$postId/like',
         data: {'username': _username, 'liked': liked},
       );
-      final count = (response.data?['like_count'] as num?)?.toInt();
+      final count = ((response.data?['likes_count'] ?? response.data?['like_count']) as num?)?.toInt();
       state = state.copyWith(
         posts: [
           for (final p in state.posts)
@@ -708,24 +902,161 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
     }
   }
 
-  Future<void> addComment(String postId, String content) async {
+  /// Returns the server-created comment so callers can show it instantly
+  /// (optimistic overlay) instead of waiting for the comments refetch.
+  Future<PostComment?> addComment(String postId, String content) async {
     try {
-      await _client.post<Map<String, dynamic>>(
+      final response = await _client.post<Map<String, dynamic>>(
         '/explore/posts/$postId/comments',
         data: {'author_username': _username, 'body': content},
       );
+      final rawComment = response.data?['comment'];
+      final created = rawComment is Map
+          ? PostComment.fromJson(rawComment.cast<String, dynamic>())
+          : null;
+      final serverCount =
+          ((response.data?['comments_count'] ?? response.data?['comment_count'])
+              as num?)?.toInt();
       state = state.copyWith(
         posts: [
           for (final p in state.posts)
             if (p.id == postId)
-              p.copyWith(commentsCount: p.commentsCount + 1)
+              p.copyWith(commentsCount: serverCount ?? p.commentsCount + 1)
             else
               p,
         ],
       );
       _ref.invalidate(postCommentsProvider(postId));
+      return created;
     } on Object catch (e) {
       state = state.copyWith(error: describeApiError(e));
+      rethrow;
+    }
+  }
+
+  Future<ExplorePost?> editPost(String postId, String content) async {
+    final trimmed = content.trim();
+    if (trimmed.isEmpty) return null;
+    try {
+      final response = await _client.patch<Map<String, dynamic>>(
+        '/explore/posts/$postId',
+        data: {'body': trimmed},
+      );
+      final raw = (response.data?['post'] as Map?)?.cast<String, dynamic>();
+      final edited = raw != null ? ExplorePost.fromJson(raw) : null;
+      if (edited != null) {
+        state = state.copyWith(posts: [
+          for (final p in state.posts) p.id == postId ? edited : p,
+        ]);
+        unawaited(_persistLocalPosts(state.posts));
+      }
+      return edited;
+    } on Object catch (e) {
+      state = state.copyWith(error: describeApiError(e));
+      rethrow;
+    }
+  }
+
+  Future<PostComment?> editComment(
+    String postId,
+    String commentId,
+    String content,
+  ) async {
+    final trimmed = content.trim();
+    if (trimmed.isEmpty) return null;
+    try {
+      final response = await _client.patch<Map<String, dynamic>>(
+        '/explore/posts/$postId/comments/$commentId',
+        data: {'body': trimmed},
+      );
+      final raw = (response.data?['comment'] as Map?)?.cast<String, dynamic>();
+      final edited = raw != null ? PostComment.fromJson(raw) : null;
+      _ref.invalidate(postCommentsProvider(postId));
+      return edited;
+    } on Object catch (e) {
+      state = state.copyWith(error: describeApiError(e));
+      rethrow;
+    }
+  }
+
+  static const _savedIdsKey = 'saved_post_ids_v1';
+
+  Future<void> _persistSavedIds() async {
+    final ids = state.posts.where((p) => p.savedByMe).map((p) => p.id).toList();
+    await _ref.read(sharedPreferencesProvider).setString(_savedIdsKey, jsonEncode(ids));
+  }
+
+  /// Bookmark toggle: optimistic local flip (persisted via the post
+  /// snapshot + saved-ids backup), then POST/DELETE on the Worker.
+  Future<bool> toggleSave(String postId) async {
+    final current = state.posts.where((p) => p.id == postId).firstOrNull;
+    final nowSaved = !(current?.savedByMe ?? false);
+    if (current != null) {
+      state = state.copyWith(posts: [
+        for (final p in state.posts)
+          p.id == postId ? p.copyWith(savedByMe: nowSaved) : p,
+      ]);
+      unawaited(_persistLocalPosts(state.posts));
+    }
+    unawaited(_persistSavedIds());
+    try {
+      if (nowSaved) {
+        await _client.post<Map<String, dynamic>>('/explore/posts/$postId/save');
+      } else {
+        await _client.delete<dynamic>('/explore/posts/$postId/save');
+      }
+    } on Object catch (e) {
+      if (current != null) {
+        state = state.copyWith(posts: [
+          for (final p in state.posts)
+            p.id == postId ? p.copyWith(savedByMe: current.savedByMe) : p,
+        ]);
+        unawaited(_persistLocalPosts(state.posts));
+        unawaited(_persistSavedIds());
+      }
+      state = state.copyWith(error: describeApiError(e));
+      rethrow;
+    }
+    _ref.invalidate(savedPostsProvider);
+    return nowSaved;
+  }
+
+  Future<void> deleteComment(String postId, String commentId) async {
+    try {
+      final response = await _client.delete<Map<String, dynamic>>(
+        '/explore/posts/$postId/comments/$commentId',
+      );
+      final serverCount =
+          ((response.data?['comments_count'] ?? response.data?['comment_count']) as num?)?.toInt();
+      state = state.copyWith(posts: [
+        for (final p in state.posts)
+          p.id == postId
+              ? p.copyWith(
+                  commentsCount: serverCount ?? (p.commentsCount - 1).clamp(0, 1 << 30))
+              : p,
+      ]);
+      _ref.invalidate(postCommentsProvider(postId));
+    } on Object catch (e) {
+      state = state.copyWith(error: describeApiError(e));
+      rethrow;
+    }
+  }
+
+  Future<void> deletePost(String postId) async {
+    final removed = state.posts.where((p) => p.id == postId).toList();
+    state = state.copyWith(
+      posts: state.posts.where((p) => p.id != postId).toList(),
+    );
+    await _persistLocalPosts(
+      _readLocalPosts().where((p) => p.id != postId).toList(),
+    );
+    try {
+      await _client.delete<dynamic>('/explore/posts/$postId');
+    } on Object catch (e) {
+      state = state.copyWith(
+        posts: [...state.posts, ...removed],
+        error: describeApiError(e),
+      );
       rethrow;
     }
   }
@@ -749,6 +1080,54 @@ final postCommentsProvider =
   return raw
       .whereType<Map>()
       .map((e) => PostComment.fromJson(e.cast<String, dynamic>()))
+      .toList();
+});
+
+class PostLike {
+  const PostLike({
+    required this.userId,
+    required this.login,
+    this.name = '',
+    this.avatarUrl,
+    this.createdAt,
+  });
+
+  final String userId;
+  final String login;
+  final String name;
+  final String? avatarUrl;
+  final DateTime? createdAt;
+
+  factory PostLike.fromJson(Map<String, dynamic> json) => PostLike(
+        userId: json['user_id']?.toString() ?? json['userId']?.toString() ?? '',
+        login: json['login']?.toString() ?? json['username']?.toString() ?? '',
+        name: json['name']?.toString() ?? '',
+        avatarUrl: json['avatar_url']?.toString(),
+        createdAt: ExplorePost._parseCreatedAt(json['created_at'] ?? json['createdAt']),
+      );
+}
+
+final postLikesProvider =
+    FutureProvider.family<List<PostLike>, String>((ref, postId) async {
+  final client = ref.watch(dioClientProvider);
+  final response = await client.get<Map<String, dynamic>>(
+    '/explore/posts/$postId/likes',
+  );
+  final raw = (response.data?['likes'] as List?) ?? const [];
+  return raw
+      .whereType<Map>()
+      .map((e) => PostLike.fromJson(e.cast<String, dynamic>()))
+      .toList();
+});
+
+/// Posts saved by the signed-in user (GET /explore/saved).
+final savedPostsProvider = FutureProvider<List<ExplorePost>>((ref) async {
+  final client = ref.watch(dioClientProvider);
+  final response = await client.get<Map<String, dynamic>>('/explore/saved');
+  final raw = (response.data?['posts'] as List?) ?? const [];
+  return raw
+      .whereType<Map>()
+      .map((e) => ExplorePost.fromJson(e.cast<String, dynamic>()))
       .toList();
 });
 
@@ -819,6 +1198,7 @@ class GroupSummary {
 
 class GithubRepo {
   const GithubRepo({
+    this.id = 0,
     required this.name,
     required this.fullName,
     this.description = '',
@@ -827,8 +1207,13 @@ class GithubRepo {
     this.language,
     this.htmlUrl = '',
     this.defaultBranch = 'main',
+    this.ownerAvatarUrl,
+    this.openIssuesCount = 0,
+    this.watchersCount = 0,
+    this.homepage = '',
   });
 
+  final int id;
   final String name;
   final String fullName;
   final String description;
@@ -837,12 +1222,32 @@ class GithubRepo {
   final String? language;
   final String htmlUrl;
   final String defaultBranch;
+  final String? ownerAvatarUrl;
+  final int openIssuesCount;
+  final int watchersCount;
+  final String homepage;
+
+  String get owner => fullName.contains('/')
+      ? fullName.split('/').first
+      : fullName;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'name': name,
+        'full_name': fullName,
+        'description': description,
+        'stargazers_count': stars,
+        'forks_count': forks,
+        'language': language,
+        'html_url': htmlUrl,
+        'default_branch': defaultBranch,
+      };
 
   factory GithubRepo.fromJson(Map<String, dynamic> json) {
     final name = _asString(json['name']);
     final owner = _asString(json['owner_login'] ?? json['owner']?['login']);
     final branch = _asString(json['default_branch']);
     return GithubRepo(
+      id: _asInt(json['id']),
       name: name,
       fullName: _asString(
         json['full_name'] ??
@@ -855,6 +1260,13 @@ class GithubRepo {
       language: json['language'] as String?,
       htmlUrl: _asString(json['html_url'] ?? json['htmlUrl']),
       defaultBranch: branch.isEmpty ? 'main' : branch,
+      ownerAvatarUrl: _asStringOrNull(json['owner'] is Map
+          ? (json['owner'] as Map)['avatar_url']
+          : json['owner_avatar_url']),
+      openIssuesCount: _asInt(json['open_issues_count'] ?? json['open_issues']),
+      watchersCount: _asInt(
+          json['subscribers_count'] ?? json['watchers_count'] ?? json['watchers']),
+      homepage: _asString(json['homepage']),
     );
   }
 }
@@ -890,6 +1302,11 @@ class FollowingUser {
 }
 
 String _asString(Object? value) => value == null ? '' : value.toString();
+
+String? _asStringOrNull(Object? value) {
+  final s = _asString(value);
+  return s.isEmpty ? null : s;
+}
 
 int _asInt(Object? value) {
   if (value is num) return value.toInt();
@@ -1004,10 +1421,45 @@ final groupsProvider = FutureProvider<List<GroupSummary>>((ref) async {
   return combined;
 });
 
+/// SharedPreferences caches so My Code / profiles still load offline or
+/// during transient Worker/GitHub errors instead of flashing empty lists.
+String _reposCacheKey(String username) => 'github_repos_cache_$username';
+String _profileCacheKey(String username) =>
+    'github_profile_cache_${username.toLowerCase()}';
+
+List<GithubRepo> _readReposCache(SharedPreferences prefs, String username) {
+  try {
+    final raw = prefs.getString(_reposCacheKey(username));
+    if (raw == null || raw.isEmpty) return const <GithubRepo>[];
+    final decoded = jsonDecode(raw);
+    if (decoded is! List) return const <GithubRepo>[];
+    return decoded
+        .whereType<Map>()
+        .map((e) => GithubRepo.fromJson(Map<String, dynamic>.from(e)))
+        .where((r) => r.name.isNotEmpty)
+        .toList();
+  } on Object {
+    return const <GithubRepo>[];
+  }
+}
+
+Future<void> _writeReposCache(
+    SharedPreferences prefs, String username, List<GithubRepo> repos) async {
+  try {
+    await prefs.setString(
+      _reposCacheKey(username),
+      jsonEncode(repos.map((r) => r.toJson()).toList()),
+    );
+  } on Object catch (_) {}
+}
+
 final githubRepositoriesProvider =
     FutureProvider.family<List<GithubRepo>, String>((ref, username) async {
-  final client = ref.watch(githubApiDioProvider);
+  // Worker proxy (uses the stored GitHub token server-side); the
+  // api.github.com Dio would 404 on '/github/repos'.
+  final client = ref.watch(dioClientProvider);
   final token = ref.watch(githubAccessTokenProvider);
+  final prefs = ref.watch(sharedPreferencesProvider);
 
   var repos = (await _safeApiList(() async {
     final response = await client.get<dynamic>(
@@ -1020,49 +1472,132 @@ final githubRepositoriesProvider =
       .where((repo) => repo.name.isNotEmpty)
       .toList();
 
-  if (repos.isEmpty && username.isNotEmpty) {
-    final items = await _publicGithubList(
-      '/users/${Uri.encodeComponent(username)}/repos?sort=updated&per_page=100',
-      token: token,
-    );
-    repos = items
-        .map(GithubRepo.fromJson)
-        .where((repo) => repo.name.isNotEmpty)
-        .toList();
+  if (repos.isNotEmpty) {
+    unawaited(_writeReposCache(prefs, username, repos));
+    return repos;
   }
-  return repos;
+
+  if (username.isNotEmpty) {
+    try {
+      final items = await _publicGithubList(
+        '/users/${Uri.encodeComponent(username)}/repos?sort=updated&per_page=100',
+        token: token,
+      );
+      repos = items
+          .map(GithubRepo.fromJson)
+          .where((repo) => repo.name.isNotEmpty)
+          .toList();
+      if (repos.isNotEmpty) {
+        unawaited(_writeReposCache(prefs, username, repos));
+        return repos;
+      }
+    } on Object catch (_) {
+      // Fall through to cache: a rate-limit/network failure must never
+      // look like "this user has no repositories".
+    }
+  }
+  return _readReposCache(prefs, username);
 });
 
+List<FollowingUser> _readFollowingCache(
+    SharedPreferences prefs, String username) {
+  try {
+    final raw = prefs.getString('github_following_cache_$username');
+    if (raw == null || raw.isEmpty) return const <FollowingUser>[];
+    final decoded = jsonDecode(raw);
+    if (decoded is! List) return const <FollowingUser>[];
+    return decoded
+        .whereType<Map>()
+        .map((e) => FollowingUser.fromJson(Map<String, dynamic>.from(e)))
+        .where((u) => u.username.isNotEmpty)
+        .toList();
+  } on Object {
+    return const <FollowingUser>[];
+  }
+}
+
+Future<void> _writeFollowingCache(
+  SharedPreferences prefs,
+  String username,
+  List<FollowingUser> users,
+) async {
+  try {
+    await prefs.setString(
+      'github_following_cache_$username',
+      jsonEncode([
+        for (final u in users)
+          <String, dynamic>{
+            'username': u.username,
+            'display_name': u.displayName,
+            'avatar_url': u.avatarUrl,
+            'has_e2e_key': u.hasE2eKey,
+            'pq_ready': u.pqReady,
+          },
+      ]),
+    );
+  } on Object catch (_) {
+    // Cache is best-effort; a failed write never breaks the feed.
+  }
+}
+
+/// Following list with cache-first rendering: cached developers show
+/// immediately, refresh in the background, and a failed refresh
+/// (offline / GitHub 403 rate limit) keeps the cached list instead of
+/// erroring the section away.
 final githubFollowingProvider =
-    FutureProvider<List<FollowingUser>>((ref) async {
-  final client = ref.watch(githubApiDioProvider);
-  final token = ref.watch(githubAccessTokenProvider);
+    StreamProvider<List<FollowingUser>>((ref) async* {
+  final prefs = ref.watch(sharedPreferencesProvider);
   final username = ref.read(authNotifierProvider).user?.username ?? '';
-  if (username.isEmpty) return const <FollowingUser>[];
+  if (username.isEmpty) {
+    yield const <FollowingUser>[];
+    return;
+  }
 
-  final raw = await _safeApiList(() async {
-    final response = await client.get<dynamic>(
-      '/github/following',
-      queryParameters: {'username': username},
-    );
-    return _asMapList(response.data, key: 'following');
-  });
-  var following = raw
-      .map(FollowingUser.fromJson)
-      .where((item) => item.username.isNotEmpty)
-      .toList();
+  final cached = _readFollowingCache(prefs, username);
+  if (cached.isNotEmpty) yield cached;
 
-  if (following.isEmpty) {
-    final items = await _publicGithubList(
-      '/users/${Uri.encodeComponent(username)}/following?per_page=100',
-      token: token,
-    );
-    following = items
+  var fresh = <FollowingUser>[];
+  try {
+    // 1) Worker proxy: uses the stored GitHub token server-side and
+    //    enriches rows with E2E/PQ key flags.
+    final raw = await _safeApiList(() async {
+      final response = await ref.read(dioClientProvider).get<dynamic>(
+        '/github/following',
+        queryParameters: {'username': username},
+      );
+      return _asMapList(response.data, key: 'following');
+    });
+    fresh = raw
         .map(FollowingUser.fromJson)
         .where((item) => item.username.isNotEmpty)
         .toList();
+  } on Object catch (_) {
+    fresh = <FollowingUser>[];
   }
-  return following;
+
+  if (fresh.isEmpty) {
+    try {
+      // 2) Direct GitHub with the signed-in user's token attached.
+      final items = await _publicGithubList(
+        '/user/following?per_page=100',
+        token: ref.read(githubAccessTokenProvider),
+      );
+      fresh = items
+          .map(FollowingUser.fromJson)
+          .where((item) => item.username.isNotEmpty)
+          .toList();
+    } on Object catch (_) {
+      fresh = <FollowingUser>[];
+    }
+  }
+
+  if (fresh.isNotEmpty) {
+    await _writeFollowingCache(prefs, username, fresh);
+    yield fresh;
+  } else if (cached.isEmpty) {
+    yield const <FollowingUser>[];
+  }
+  // cached.isNotEmpty && fresh empty: already yielded cache; keep it.
 });
 
 /// Live GitHub user search, used by @mention autocomplete and the developer
@@ -1224,28 +1759,79 @@ Options _githubOptions([String? token, bool readErrors = false]) => Options(
           readErrors ? (status) => status != null && status < 500 : null,
     );
 
+GithubProfile? _readProfileCache(SharedPreferences prefs, String username) {
+  try {
+    final raw = prefs.getString(_profileCacheKey(username));
+    if (raw == null || raw.isEmpty) return null;
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return null;
+    return GithubProfile.fromJson(decoded.cast<String, dynamic>());
+  } on Object {
+    return null;
+  }
+}
+
 final githubProfileProvider =
     FutureProvider.family<GithubProfile?, String>((ref, username) async {
   if (username.isEmpty) return null;
-  final token = ref.watch(githubPatProvider);
+  final clean = username.startsWith('@') ? username.substring(1) : username;
+  final prefs = ref.watch(sharedPreferencesProvider);
+  final client = ref.watch(dioClientProvider);
+
+  // 1) Worker proxy with the caller's stored OAuth token (5,000 req/hr).
+  //    A genuine upstream 404 means "no such user" -> null. Any other
+  //    failure (401/403/5xx/offline) must NOT masquerade as "not found".
+  Object? workerError;
+  try {
+    final response = await client.get<dynamic>(
+      '/github/users/${Uri.encodeComponent(clean)}',
+    );
+    final data = response.data;
+    final user = data is Map ? data['user'] : null;
+    if (user is Map) {
+      final map = Map<String, dynamic>.from(user);
+      unawaited(prefs.setString(_profileCacheKey(clean), jsonEncode(map)));
+      return GithubProfile.fromJson(map);
+    }
+  } on DioException catch (e) {
+    if (e.response?.statusCode == 404) return null;
+    workerError = e;
+  } on Object catch (e) {
+    workerError = e;
+  }
+
+  // 2) Direct api.github.com with the hydrated OAuth/PAT token (not PAT-only).
+  final token = ref.watch(githubAccessTokenProvider);
   final raw = await _safeApiList(() async {
     final response = await Dio().get<dynamic>(
-      'https://api.github.com/users/${Uri.encodeComponent(username)}',
+      'https://api.github.com/users/${Uri.encodeComponent(clean)}',
       options: _githubOptions(token),
     );
     return <Map<String, dynamic>>[
       if (response.data is Map) Map<String, dynamic>.from(response.data as Map)
     ];
   });
-  if (raw.isEmpty) return null;
-  return GithubProfile.fromJson(raw.first);
+  if (raw.isNotEmpty) {
+    unawaited(prefs.setString(_profileCacheKey(clean), jsonEncode(raw.first)));
+    return GithubProfile.fromJson(raw.first);
+  }
+
+  // 3) Last cached profile, else surface the error (sheet shows an error,
+  //    not a false "GitHub profile not found").
+  final cached = _readProfileCache(prefs, clean);
+  if (cached != null) return cached;
+  if (workerError != null) {
+    throw StateError(
+        'Could not load GitHub profile for @$clean: ${_githubErrorText(workerError)}');
+  }
+  return null;
 });
 
 final githubSocialAccountsProvider =
     FutureProvider.family<List<GithubSocialAccount>, String>(
         (ref, username) async {
   if (username.isEmpty) return const <GithubSocialAccount>[];
-  final token = ref.watch(githubPatProvider);
+  final token = ref.watch(githubAccessTokenProvider);
   final raw = await _safeApiList(() async {
     final response = await Dio().get<dynamic>(
       'https://api.github.com/users/${Uri.encodeComponent(username)}/social_accounts',
@@ -1256,10 +1842,14 @@ final githubSocialAccountsProvider =
   return raw.map(GithubSocialAccount.fromJson).toList();
 });
 
-Future<String?> _fetchRawReadme(String encodedPath, String? token) async {
+Future<String?> _fetchRawReadme(String encodedPath, String? token,
+    {String? ref}) async {
   try {
     final response = await Dio().get<String>(
       'https://api.github.com/repos/$encodedPath/readme',
+      queryParameters: {
+        if (ref != null && ref.isNotEmpty) 'ref': ref,
+      },
       options: Options(
         responseType: ResponseType.plain,
         validateStatus: (_) => true,
@@ -1280,26 +1870,83 @@ Future<String?> _fetchRawReadme(String encodedPath, String? token) async {
   }
 }
 
+/// README via the Worker proxy (caller's stored token) first, then the
+/// direct api.github.com raw call with the hydrated OAuth/PAT token.
+Future<String?> _fetchReadmeViaWorker(
+    DioClient client, String workerPath,
+    {Map<String, dynamic>? queryParameters}) async {
+  try {
+    final response = await client.get<dynamic>(workerPath,
+        queryParameters: queryParameters);
+    final data = response.data;
+    if (data is Map && data['content'] is String) {
+      final content = data['content'] as String;
+      if (content.trim().isNotEmpty) return content;
+    }
+  } on Object catch (_) {
+    // Fall through to the direct call.
+  }
+  return null;
+}
+
 final githubProfileReadmeProvider =
     FutureProvider.family<String?, String>((ref, username) async {
   if (username.isEmpty) return null;
-  final login = Uri.encodeComponent(username);
-  return _fetchRawReadme('$login/$login', ref.watch(githubPatProvider));
+  final clean = username.startsWith('@') ? username.substring(1) : username;
+  final login = Uri.encodeComponent(clean);
+  final viaWorker = await _fetchReadmeViaWorker(
+    ref.watch(dioClientProvider),
+    '/github/users/$login/readme',
+  );
+  if (viaWorker != null) return viaWorker;
+  return _fetchRawReadme('$login/$login', ref.watch(githubAccessTokenProvider));
 });
 
 final githubRepoReadmeProvider =
     FutureProvider.family<String?, String>((ref, fullName) async {
-  final parts = fullName.split('/');
+  // Key format: '<owner>/<repo>' or '<owner>/<repo>@<branch>'.
+  var branch = 'main';
+  var repoFullName = fullName;
+  final at = fullName.lastIndexOf('@');
+  if (at > 0) {
+    repoFullName = fullName.substring(0, at);
+    branch = fullName.substring(at + 1);
+    if (branch.isEmpty) branch = 'main';
+  }
+  final parts = repoFullName.split('/');
   if (parts.length < 2 || parts.first.isEmpty) return null;
+  final owner = Uri.encodeComponent(parts.first);
+  final repo = Uri.encodeComponent(parts.sublist(1).join('/'));
+  final viaWorker = await _fetchReadmeViaWorker(
+    ref.watch(dioClientProvider),
+    '/github/repos/$owner/$repo/readme',
+    queryParameters: {'ref': branch},
+  );
+  if (viaWorker != null) return viaWorker;
   final path = parts.map(Uri.encodeComponent).join('/');
-  return _fetchRawReadme(path, ref.watch(githubPatProvider));
+  return _fetchRawReadme(path, ref.watch(githubAccessTokenProvider),
+      ref: branch);
 });
 
 final githubRepoDetailProvider =
     FutureProvider.family<GithubRepo?, String>((ref, fullName) async {
   if (!fullName.contains('/')) return null;
-  final token = ref.watch(githubPatProvider);
   final parts = fullName.split('/');
+  // Worker proxy first (stored-token quota), direct call as fallback.
+  try {
+    final response = await ref.watch(dioClientProvider).get<dynamic>(
+          '/github/repos/${Uri.encodeComponent(parts.first)}/'
+          '${Uri.encodeComponent(parts.sublist(1).join('/'))}',
+        );
+    final data = response.data;
+    final repo = data is Map ? data['repo'] : null;
+    if (repo is Map) {
+      return GithubRepo.fromJson(Map<String, dynamic>.from(repo));
+    }
+  } on Object catch (_) {
+    // Fall through to the direct call.
+  }
+  final token = ref.watch(githubAccessTokenProvider);
   final raw = await _safeApiList(() async {
     final response = await Dio().get<dynamic>(
       'https://api.github.com/repos/${Uri.encodeComponent(parts.first)}/'
@@ -1318,7 +1965,7 @@ final githubEventsProvider =
     FutureProvider.family<List<GithubEventSummary>, String>(
         (ref, username) async {
   if (username.isEmpty) return const <GithubEventSummary>[];
-  final token = ref.watch(githubPatProvider);
+  final token = ref.watch(githubAccessTokenProvider);
   final raw = await _safeApiList(() async {
     final response = await Dio().get<dynamic>(
       'https://api.github.com/users/${Uri.encodeComponent(username)}/events/public?per_page=30',
@@ -1389,7 +2036,7 @@ final githubContributionsProvider =
 
 final trendingRepositoriesProvider =
     FutureProvider.family<List<GithubRepo>, String>((ref, language) async {
-  final token = ref.watch(githubPatProvider);
+  final token = ref.watch(githubAccessTokenProvider);
   final thirtyDaysAgo = DateTime.now()
       .subtract(const Duration(days: 30))
       .toIso8601String()

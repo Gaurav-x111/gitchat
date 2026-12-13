@@ -13,17 +13,32 @@ import '../features/explore/screens/explore_repos_screen.dart';
 import '../features/explore/screens/explore_screen.dart';
 import '../features/explore/screens/post_detail_page.dart';
 import '../features/group_chat/screens/group_chat_screen.dart';
+import '../features/bots/screens/bot_thread_screen.dart';
 import '../features/messages/screens/messages_screen.dart';
 import '../features/notifications/screens/notifications_screen.dart';
 import '../features/settings/screens/settings_screen.dart';
+import '../core/deep_links/github_deep_links.dart';
 import '../features/code/screens/code_screen.dart';
 import '../features/code/screens/repo_browser_screen.dart';
+
+/// Root navigator key: chat routes are parented here so pushing a chat
+/// from any tab/sheet/repo screen stacks on the root navigator instead of
+/// colliding with the branch navigator's Page keys
+/// ('!keyReservation.contains(key)' crash).
+final rootNavigatorKey = GlobalKey<NavigatorState>();
+
+Page<void> _chatPage(GoRouterState state) => MaterialPage<void>(
+      // pageKey is unique per imperative push; uri distinguishes chats.
+      key: ValueKey('chat-${state.pageKey.value}-${state.uri}'),
+      child: ChatScreen(username: state.pathParameters['username'] ?? ''),
+    );
 
 /// Router is a provider so the redirect guard can react to auth changes.
 final routerProvider = Provider<GoRouter>((ref) {
   final notifier = ValueNotifier<AuthState>(ref.read(authNotifierProvider));
 
   final router = GoRouter(
+    navigatorKey: rootNavigatorKey,
     initialLocation: '/auth',
     refreshListenable: notifier,
     redirect: (context, state) {
@@ -64,18 +79,21 @@ final routerProvider = Provider<GoRouter>((ref) {
                   GoRoute(
                     path: 'chat/:username',
                     name: 'chat',
-                    builder: (context, state) => ChatScreen(
-                        username: state.pathParameters['username'] ?? '',
-                        initialCommand:
-                            state.uri.queryParameters['command'] ?? ''),
+                    parentNavigatorKey: rootNavigatorKey,
+                    pageBuilder: (context, state) => _chatPage(state),
                   ),
                   GoRoute(
                     path: 'dm/:username',
                     name: 'dmChat',
-                    builder: (context, state) => ChatScreen(
-                        username: state.pathParameters['username'] ?? '',
-                        initialCommand:
-                            state.uri.queryParameters['command'] ?? ''),
+                    parentNavigatorKey: rootNavigatorKey,
+                    pageBuilder: (context, state) => _chatPage(state),
+                  ),
+                  GoRoute(
+                    path: 'bots/:threadId',
+                    name: 'botThread',
+                    builder: (context, state) => BotThreadScreen(
+                      threadId: state.pathParameters['threadId'] ?? '',
+                    ),
                   ),
                   GoRoute(
                     path: 'group/:groupId',
@@ -84,6 +102,21 @@ final routerProvider = Provider<GoRouter>((ref) {
                         groupId: state.pathParameters['groupId'] ?? ''),
                   ),
                 ],
+              ),
+            ],
+          ),
+          // Branch order MUST match AdaptiveShell._destinations order:
+          // Messages(0), My Code(1), Explore(2), Notifications(3), Settings(4).
+          // Previously Explore/Code were swapped and Settings lived outside
+          // the shell, so tab taps used context.go() (not goBranch) and tore
+          // down/rebuilt branch navigators, producing duplicate Page keys
+          // ('!keyReservation.contains(key)') in the root Navigator.
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/code',
+                name: 'code',
+                builder: (context, state) => const CodeScreen(),
               ),
             ],
           ),
@@ -111,18 +144,11 @@ final routerProvider = Provider<GoRouter>((ref) {
                   GoRoute(
                     path: 'repos',
                     name: 'exploreRepos',
-                    builder: (context, state) => const ExploreReposScreen(),
+                    builder: (context, state) => ExploreReposScreen(
+                      initialQuery: state.uri.queryParameters['q'] ?? '',
+                    ),
                   ),
                 ],
-              ),
-            ],
-          ),
-          StatefulShellBranch(
-            routes: [
-              GoRoute(
-                path: '/code',
-                name: 'code',
-                builder: (context, state) => const CodeScreen(),
               ),
             ],
           ),
@@ -132,6 +158,15 @@ final routerProvider = Provider<GoRouter>((ref) {
                 path: '/notifications',
                 name: 'notifications',
                 builder: (context, state) => const NotificationsScreen(),
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/settings',
+                name: 'settings',
+                builder: (context, state) => const SettingsScreen(),
               ),
             ],
           ),
@@ -147,27 +182,34 @@ final routerProvider = Provider<GoRouter>((ref) {
         ),
       ),
       GoRoute(
+        path: '/github-user/:username',
+        name: 'githubUser',
+        builder: (context, state) => GithubUserPage(
+          username: state.pathParameters['username'] ?? '',
+        ),
+      ),
+      GoRoute(
         path: '/call/:roomId',
         name: 'call',
         builder: (context, state) => CallScreen(
-          username: state.pathParameters['roomId'] ?? '',
+          username: state.uri.queryParameters['peer'] ??
+              state.pathParameters['roomId'] ??
+              '',
           roomId: state.pathParameters['roomId'] ?? '',
           video: state.uri.queryParameters['mode'] == 'video' ||
               state.uri.queryParameters['video'] == 'true',
           jwtToken: 'dummy-jwt-token',
           avatarUrl: ref.read(authNotifierProvider).user?.avatarUrl ?? '',
+          peerAvatarUrl: state.uri.queryParameters['avatar'] ?? '',
         ),
-      ),
-      GoRoute(
-        path: '/settings',
-        name: 'settings',
-        builder: (context, state) => const SettingsScreen(),
       ),
     ],
   );
 
+  final disposeDeepLinks = installGitHubDeepLinks(router);
   ref.listen<AuthState>(authNotifierProvider, (_, next) => notifier.value = next);
   ref.onDispose(() {
+    disposeDeepLinks();
     notifier.dispose();
     router.dispose();
   });

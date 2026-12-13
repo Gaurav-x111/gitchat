@@ -1,5 +1,8 @@
 // apps/client/lib/features/settings/screens/settings_screen.dart
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'dart:async';
+
+import 'package:flutter/services.dart'
+    show Clipboard, ClipboardData, MethodChannel, PlatformException;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -11,9 +14,48 @@ import '../../../core/widgets/github_avatar.dart';
 import '../../../src/rust/core_service.dart';
 import '../../di/providers.dart';
 import '../../di/pq_providers.dart';
+import '../../bots/bot_providers.dart';
+import '../../bots/widgets/git_hub_bots_settings.dart';
+import '../../profile/widgets/profile_status_sheet.dart';
 import '../../../engines/backup/github_backup_provider.dart';
 import '../../../engines/backup/google_drive_backup_provider.dart';
 import '../../../engines/backup/local_backup_provider.dart';
+
+Future<void> _openByDefaultSettings(BuildContext context) async {
+  const channel = MethodChannel('gitchat/app_links');
+  try {
+    final opened =
+        await channel.invokeMethod<bool>('openByDefaultSettings') ?? false;
+    if (!opened && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text(
+            'On this Android version, enable GitHub links via App info → Open by default.'),
+      ));
+    }
+  } on PlatformException {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text(
+            'Could not open link settings. Use App info → Open by default → github.com.'),
+      ));
+    }
+  } on Object catch (_) {
+    // Non-Android platforms have no equivalent screen.
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Link settings are only available on Android.'),
+      ));
+    }
+  }
+}
+
+String _statusSubtitle(WidgetRef ref, String username) {
+  if (username.isEmpty) return 'No status set';
+  final status = ref.watch(profileStatusProvider(username));
+  return status.isEmpty
+      ? 'No status set'
+      : '${status.emoji} ${status.displayText}';
+}
 
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key});
@@ -57,6 +99,17 @@ class SettingsScreen extends ConsumerWidget {
                       avatarUrl: auth.user?.avatarUrl ?? '',
                       colors: colors,
                     ),
+                    _Tile(
+                      icon: Icons.emoji_emotions_outlined,
+                      title: 'Edit status',
+                      subtitle: _statusSubtitle(ref, auth.user?.username ?? ''),
+                      colors: colors,
+                      onTap: () => showEditStatusSheet(
+                        context,
+                        ref,
+                        auth.user?.username ?? '',
+                      ),
+                    ),
                     ref.watch(pqIdentityProvider).when(
                           data: (identity) => _IdentityCard(
                             identity: identity,
@@ -80,6 +133,9 @@ class SettingsScreen extends ConsumerWidget {
                       subtitle: 'Return to the sign-in screen',
                       colors: colors,
                       onTap: () async {
+                        final botRepo = ref.read(botRepositoryProvider);
+                        await botRepo?.revokeTokensOnSignOut();
+                        await botRepo?.wipeAll();
                         await ref.read(authNotifierProvider.notifier).signOut();
                         if (context.mounted) context.go('/auth');
                       },
@@ -182,6 +238,14 @@ class SettingsScreen extends ConsumerWidget {
                 ),
                 const SizedBox(height: AppSpacing.xl),
                 _Section(
+                  title: 'GITHUB BOTS',
+                  colors: colors,
+                  children: [
+                    GitHubBotsSettings(colors: colors),
+                  ],
+                ),
+                const SizedBox(height: AppSpacing.xl),
+                _Section(
                   title: 'APPEARANCE',
                   colors: colors,
                   children: [
@@ -199,24 +263,80 @@ class SettingsScreen extends ConsumerWidget {
                 ),
                 const SizedBox(height: AppSpacing.xl),
                 _Section(
+                  title: 'LINKS',
+                  colors: colors,
+                  children: [
+                    _Tile(
+                      icon: Icons.open_in_browser_outlined,
+                      title: 'Open GitHub links in GitChat',
+                      subtitle:
+                          'Enable “Open supported links → github.com” so GitHub URLs open in-app',
+                      colors: colors,
+                      onTap: () => unawaited(_openByDefaultSettings(context)),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AppSpacing.xl),
+                _Section(
                   title: 'ABOUT',
                   colors: colors,
                   children: [
                     _Tile(
                       icon: Icons.info_outline,
                       title: 'Version',
-                      subtitle: '0.1.0 · Phase 2 UI',
+                      subtitle: 'v1.0.0',
                       colors: colors,
                       onTap: () {},
                     ),
                     _Tile(
                       icon: Icons.privacy_tip_outlined,
                       title: 'Privacy',
-                      subtitle: 'Peer-to-peer by default, zero paid servers',
+                      subtitle:
+                          'Hybrid Post-Quantum E2EE (X25519 + ML-KEM-768, AES-256-GCM) · P2P via iroh',
                       colors: colors,
                       onTap: () {},
                     ),
                   ],
+                ),
+                const SizedBox(height: AppSpacing.xl),
+                // Attribution signature: cc @Gaurav-x111 -> own repo screen.
+                Center(
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(AppSpacing.sm),
+                    onTap: () => context.push('/repo/Gaurav-x111/gitchat'),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: AppSpacing.md,
+                        vertical: AppSpacing.sm,
+                      ),
+                      child: Text.rich(
+                        TextSpan(
+                          children: [
+                            TextSpan(
+                              text: 'cc ',
+                              style: TextStyle(
+                                color: colors.textSecondary,
+                                fontSize: 15,
+                                fontStyle: FontStyle.italic,
+                                fontFamily: 'serif',
+                              ),
+                            ),
+                            TextSpan(
+                              text: '@Gaurav-x111',
+                              style: TextStyle(
+                                color: colors.accentBlue,
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                                fontStyle: FontStyle.italic,
+                                letterSpacing: 1.1,
+                                fontFamily: 'monospace',
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
                 const SizedBox(height: AppSpacing.xl),
               ],
