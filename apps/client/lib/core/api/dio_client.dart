@@ -1,5 +1,17 @@
 // apps/client/lib/core/api/dio_client.dart
+import 'dart:async';
+
 import 'package:dio/dio.dart';
+
+import '../network/doh_http_adapter.dart';
+import '../network/doh_resolver.dart';
+import '../network/network_diagnostics.dart';
+
+export '../network/network_diagnostics.dart'
+    show formatLoginError, classifyNetworkFailure, NetworkFailureKind;
+
+DohResolver createDefaultDohResolver() =>
+    DohResolver(fetcher: defaultDohJsonFetcher());
 
 /// Thin, testable wrapper around Dio.
 ///
@@ -8,23 +20,36 @@ import 'package:dio/dio.dart';
 /// is present it is sent as a Bearer token as well.
 class DioClient {
   DioClient({
-    required this.baseUrl,
+    required String baseUrl,
     Dio? dio,
     String? token,
     String? username,
     this.tokenResolver,
     this.usernameResolver,
-  })  : _dio = dio ?? Dio(),
+    this.dohResolver,
+    HttpClientAdapter? httpClientAdapter,
+    this.retryDelay = const Duration(milliseconds: 1500),
+  })  : baseUrl = baseUrl,
+        _dio = dio ?? Dio(),
         _token = token,
         _username = username {
     _dio.options
       ..baseUrl = baseUrl
-      ..connectTimeout = const Duration(seconds: 10)
+      // 25s connect tolerates slow mobile radios negotiating TLS to a
+      // cold Worker (was 10s — spurious connectTimeouts on 3G/4G).
+      ..connectTimeout = const Duration(seconds: 25)
       // 30s tolerates mobile jitter + Worker cold starts (comment POST
       // previously surfaced spurious 15s receiveTimeouts).
       ..sendTimeout = const Duration(seconds: 30)
       ..receiveTimeout = const Duration(seconds: 30)
       ..headers = {'Content-Type': 'application/json'};
+
+    // DoH fallback for *.workers.dev (native only; null on web). An
+    // explicitly injected Dio keeps its own adapter (used by tests);
+    // pass httpClientAdapter to override either way.
+    final adapter = httpClientAdapter ??
+        (dio == null ? createDohAwareAdapter(_resolver) : null);
+    if (adapter != null) _dio.httpClientAdapter = adapter;
 
     _dio.interceptors.add(
       InterceptorsWrapper(
@@ -51,16 +76,25 @@ class DioClient {
           }
           handler.next(options);
         },
-        onError: (error, handler) {
-          // Expired/mismatched JWT: let the session owner clear the stale
-          // token and route to sign-in instead of surfacing raw 401 walls.
-          // Login-exchange routes are exempt (no session exists yet).
-          final path = error.requestOptions.path;
-          final isLoginRoute =
-              path.contains('/auth/github') || path.contains('/auth/dev');
-          if (error.response?.statusCode == 401 && !isLoginRoute) {
-            onUnauthorized?.call();
+        onError: (error, handler) async {
+          // Single automatic retry (1.5s backoff) for transient mobile
+          // failures on idempotent GETs and /auth/* exchanges.
+          if (isRetryable(error)) {
+            try {
+              await Future<void>.delayed(retryDelay);
+              error.requestOptions.extra[_retriedKey] = true;
+              final response = await _dio.fetch<dynamic>(error.requestOptions);
+              handler.resolve(response);
+              return;
+            } on DioException catch (retryError) {
+              handler.next(retryError);
+              return;
+            } on Object {
+              handler.next(error);
+              return;
+            }
           }
+          _notifyUnauthorized(error);
           handler.next(error);
         },
       ),
@@ -71,10 +105,57 @@ class DioClient {
   /// Wired by AuthNotifier to expire the local session.
   void Function()? onUnauthorized;
 
-  final String baseUrl;
+  String baseUrl;
   final Dio _dio;
   String? _token;
   String? _username;
+
+  /// DoH resolver backing the transport fallback (injectable for tests).
+  final DohResolver? dohResolver;
+  DohResolver get _resolver => dohResolver ?? createDefaultDohResolver();
+
+  /// Backoff before the single automatic retry.
+  final Duration retryDelay;
+
+  static const String _retriedKey = '__gitchatRetried';
+
+  /// Expired/mismatched JWT: let the session owner clear the stale token
+  /// and route to sign-in instead of surfacing raw 401 walls.
+  /// Login-exchange routes are exempt (no session exists yet).
+  void _notifyUnauthorized(DioException error) {
+    final path = error.requestOptions.path;
+    final isLoginRoute =
+        path.contains('/auth/github') || path.contains('/auth/dev');
+    if (error.response?.statusCode == 401 && !isLoginRoute) {
+      onUnauthorized?.call();
+    }
+  }
+
+  /// One retry only, only for connectionTimeout/connectionError, only
+  /// for idempotent GETs and `/auth/*` requests, and only when the body
+  /// can be replayed (not a stream/FormData, which are single-use).
+  static bool isRetryableRequest(DioException error) {
+    final options = error.requestOptions;
+    if (options.extra[_retriedKey] == true) return false;
+    if (error.type != DioExceptionType.connectionTimeout &&
+        error.type != DioExceptionType.connectionError) {
+      return false;
+    }
+    final data = options.data;
+    if (data is Stream || data is FormData) return false;
+    final method = options.method.toUpperCase();
+    final path = options.path;
+    return method == 'GET' || path.contains('/auth/');
+  }
+
+  bool isRetryable(DioException error) => isRetryableRequest(error);
+
+  /// Repoint this client at [url] in place (login-screen Server URL
+  /// override). Existing interceptors/credentials are kept.
+  void setBaseUrl(String url) {
+    baseUrl = url;
+    _dio.options.baseUrl = url;
+  }
 
   /// Last-resort session lookup (persisted JWT), consulted on every
   /// request when no in-memory token is set.
@@ -122,7 +203,7 @@ String describeApiError(Object error) {
       case DioExceptionType.receiveTimeout:
         return 'Request timed out. Check your connection and try again.';
       case DioExceptionType.connectionError:
-        return 'Cannot reach the server at ${error.requestOptions.baseUrl}.';
+        return classifyNetworkFailure(error).message;
       case DioExceptionType.badResponse:
         final status = error.response?.statusCode;
         if (status == 401) {

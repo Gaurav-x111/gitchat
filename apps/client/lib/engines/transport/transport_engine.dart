@@ -17,6 +17,15 @@ abstract class TransportEngine {
   /// Fetch pending messages for a recipient username.
   Future<List<OfflineMessage>> fetchOfflineMessages(String recipientUsername);
 
+  /// Incremental conversation delta: messages with [peer] newer than the
+  /// message id [afterId] (empty = from the start). Defaults to the plain
+  /// inbox fetch for engines without a conversation endpoint.
+  Future<List<OfflineMessage>> fetchConversationMessages(
+    String peer, {
+    String? afterId,
+  }) =>
+      fetchOfflineMessages(peer);
+
   /// Acknowledge messages by deleting them from the inbox. Returns the number
   /// of rows actually removed by the server.
   Future<int> acknowledgeMessages(List<String> messageIds);
@@ -61,6 +70,8 @@ class OfflineMessage {
     required this.encryptedPayload,
     required this.nonce,
     required this.createdAt,
+    this.clientMessageId,
+    this.status,
   });
 
   /// Server-issued 32-character hex id (never coerced to an integer).
@@ -70,4 +81,10 @@ class OfflineMessage {
   final String encryptedPayload;
   final String nonce;
   final int createdAt;
+
+  /// Sender's client-generated id (echoed by the server), when present.
+  final String? clientMessageId;
+
+  /// Server delivery state at fetch time (`sent`/`delivered`/`queued`).
+  final String? status;
 }

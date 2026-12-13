@@ -9,6 +9,7 @@ import 'package:flutter_web_auth_2_platform_interface/flutter_web_auth_2_platfor
 
 import '../../core/api/dio_client.dart';
 import '../../core/config/app_config.dart';
+import '../../core/network/doh_http_adapter.dart';
 import '../../core/platform/platform_info.dart';
 import 'models/user.dart';
 
@@ -141,13 +142,21 @@ static Future<void> clearDanglingCalls() async {
             ? AppConfig.instance.serverOAuthCallbackUrl
             : AppConfig.instance.oauthRedirectUrl,
       },
-    ).onError((e, stackTrace) {
+    ).onError((e, stackTrace) async {
       if (e is DioException) {
         final serverMsg = e.response?.data?['error'] as String?;
         if (serverMsg != null && serverMsg.isNotEmpty) {
           throw OAuthUnavailable(serverMsg);
         }
-        throw OAuthUnavailable(describeApiError(e));
+        // Distinguish offline vs DNS/ISP block vs timeout for the login
+        // banner: probe 1.1.1.1 only on connection failures (failure
+        // path only, never on the happy path).
+        final reachable = e.type == DioExceptionType.connectionError
+            ? await probeInternetViaDoh()
+            : null;
+        throw OAuthUnavailable(
+          formatLoginError(e, internetReachable: reachable),
+        );
       }
       throw OAuthUnavailable(e.toString());
     });

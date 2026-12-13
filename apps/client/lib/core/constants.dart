@@ -49,6 +49,8 @@ class AppConstants {
   static const String currentUserKey = 'current_user';
   static const String accessTokenKey = 'access_token';
   static const String themeModeKey = 'theme_mode';
+  /// Login-screen "Server URL" override (persisted custom API base URL).
+  static const String serverUrlOverrideKey = 'server_url_override';
 }
 
 // Theme constants matching GitHub Dark Dimmed / Linear aesthetic

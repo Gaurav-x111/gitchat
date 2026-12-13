@@ -75,7 +75,13 @@ class HybridTransportEngine implements TransportEngine {
 
     final xKey = peer?.publicKey ?? '';
     if (xKey.isEmpty) {
-      final message = 'Queued until @$recipientUsername signs in';
+      // Recipient has no registered E2EE key yet (signed in but their node
+      // has not registered keys, or not signed in at all). Keep the row
+      // queued locally; the outbox auto-flush retries shortly (see
+      // ChatRepository) instead of trapping the message for an hour.
+      final message = peer == null
+          ? 'Queued until @$recipientUsername signs in'
+          : 'Waiting for @$recipientUsername to finish signing in…';
       _status.add(TransportStatus(isOnline: false, error: message));
       return SendReceipt(
         clientMessageId: id,
@@ -92,31 +98,52 @@ class HybridTransportEngine implements TransportEngine {
         peer?.mlkem768PublicKeyB64,
         content,
       );
+      // Canonical DM endpoint: an existing recipient is stored 'sent'
+      // and pushed over USER_HUB immediately (recipient_online).
       final response = await client.post<Map<String, dynamic>>(
-        '/inbox',
+        '/messages',
         data: {
           'recipient_username': recipientUsername,
           'sender_username': senderUsername,
           'ciphertext': envelope,
           'nonce': 'hybrid-v2',
+          // One-line plaintext snippet for the FCM preview only (the
+          // server never stores it as the message body).
+          'preview': _previewOf(content),
           'client_message_id': id,
           if (groupId != null) 'group_id': groupId,
         },
       );
-      final serverId = response.data?['message_id'] as String?;
+      final serverMessage = response.data?['message'] as Map?;
+      final serverId = (serverMessage?['id'] ?? response.data?['message_id'] ?? response.data?['id']) as String?;
       if (serverId == null || serverId.isEmpty) {
         return _fail(id, 'Server did not acknowledge the message.');
       }
+      final serverStatus = serverMessage?['status'] as String?;
       _status.add(TransportStatus(isOnline: false, peerId: nodeId.isEmpty ? null : nodeId));
       return SendReceipt(
         clientMessageId: id,
         delivered: true,
         viaP2P: false,
         serverMessageId: serverId,
+        statusOverride: serverStatus,
       );
     } on Object catch (e) {
       return _fail(id, 'Inbox delivery failed: $e');
     }
+  }
+
+  /// One-line preview (wire marker and media payload stripped, 80 chars).
+  static String _previewOf(String content) {
+    var text = content;
+    if (text.startsWith('\u0001')) {
+      final end = text.indexOf('\u0001', 1);
+      if (end >= 0) text = text.substring(end + 1);
+    }
+    final mediaAt = text.indexOf('\ndata:image');
+    if (mediaAt >= 0) text = text.substring(0, mediaAt);
+    final oneLine = text.replaceAll('\n', ' ').trim();
+    return oneLine.length <= 80 ? oneLine : oneLine.substring(0, 80);
   }
 
   SendReceipt _fail(String id, String error) {
@@ -129,6 +156,29 @@ class HybridTransportEngine implements TransportEngine {
     );
   }
 
+  /// Parse a server message list (`messages` or legacy `records`).
+  static List<OfflineMessage> parseOfflineMessages(List<dynamic> raw) {
+    final result = <OfflineMessage>[];
+    for (final entry in raw) {
+      if (entry is! Map) continue;
+      final item = entry.cast<String, dynamic>();
+      final id = '${item['id'] ?? ''}';
+      if (id.isEmpty) continue;
+      final groupId = item['group_id'];
+      result.add(OfflineMessage(
+        id: id,
+        senderUsername: '${item['sender_username'] ?? ''}',
+        groupId: groupId is String && groupId.isNotEmpty ? groupId : null,
+        encryptedPayload: '${item['ciphertext'] ?? item['text'] ?? ''}',
+        nonce: '${item['nonce'] ?? ''}',
+        createdAt: (item['created_at'] as num?)?.toInt() ?? 0,
+        clientMessageId: item['client_message_id'] as String?,
+        status: item['status'] as String?,
+      ));
+    }
+    return result;
+  }
+
   @override
   Future<List<OfflineMessage>> fetchOfflineMessages(
     String recipientUsername,
@@ -137,23 +187,23 @@ class HybridTransportEngine implements TransportEngine {
       '/inbox',
       queryParameters: {'username': recipientUsername},
     );
-    final raw = (response.data?['messages'] as List?) ?? const <Object>[];
-    final result = <OfflineMessage>[];
-    for (final entry in raw) {
-      final item = (entry as Map).cast<String, dynamic>();
-      final id = '${item['id'] ?? ''}';
-      if (id.isEmpty) continue;
-      final groupId = item['group_id'];
-      result.add(OfflineMessage(
-        id: id,
-        senderUsername: '${item['sender_username'] ?? ''}',
-        groupId: groupId is String && groupId.isNotEmpty ? groupId : null,
-        encryptedPayload: '${item['ciphertext'] ?? ''}',
-        nonce: '${item['nonce'] ?? ''}',
-        createdAt: (item['created_at'] as num?)?.toInt() ?? 0,
-      ));
-    }
-    return result;
+    final raw = (response.data?['messages'] ?? response.data?['records'] ?? const <Object>[]) as List;
+    return parseOfflineMessages(raw);
+  }
+
+  @override
+  Future<List<OfflineMessage>> fetchConversationMessages(
+    String peer, {
+    String? afterId,
+  }) async {
+    final response = await client.get<Map<String, dynamic>>(
+      '/messages/${Uri.encodeComponent(peer)}',
+      queryParameters: {
+        if (afterId != null && afterId.isNotEmpty) 'after': afterId,
+      },
+    );
+    final raw = (response.data?['messages'] ?? const <Object>[]) as List;
+    return parseOfflineMessages(raw);
   }
 
   @override

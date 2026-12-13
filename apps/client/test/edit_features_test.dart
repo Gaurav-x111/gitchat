@@ -46,7 +46,14 @@ class _CaptureTransport implements TransportEngine {
   Future<List<OfflineMessage>> fetchOfflineMessages(String recipientUsername) =>
       Future.value(const []);
 
-  @override
+    @override
+  Future<List<OfflineMessage>> fetchConversationMessages(
+    String peer, {
+    String? afterId,
+  }) =>
+      fetchOfflineMessages(peer);
+
+@override
   Future<int> acknowledgeMessages(List<String> messageIds) async =>
       messageIds.length;
 }

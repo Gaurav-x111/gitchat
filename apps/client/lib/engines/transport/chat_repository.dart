@@ -186,14 +186,19 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
   }
 
   /// Retry all pending/failed rows with exponential backoff. Called on send,
-  /// on reconnect and on a timer.
-  Future<void> flushOutgoing() async {
+  /// on reconnect and on a timer. [force] (startup / socket connect / chat
+  /// open) ignores nextAttemptAt so queued rows flush immediately.
+  Future<void> flushOutgoing({bool force = false}) async {
     final now = DateTime.now().microsecondsSinceEpoch;
-    final pending = await (db.select(db.messages)
-          ..where((m) =>
-              m.deliveryStatus.isIn(<String>['sending', 'failed', 'queued']))
-          ..where((m) => m.nextAttemptAt.isNull() | m.nextAttemptAt.isSmallerThanValue(now)))
-        .get();
+    final pendingQuery = db.select(db.messages)
+      ..where((m) =>
+          m.deliveryStatus.isIn(<String>['sending', 'failed', 'queued']));
+    if (!force) {
+      pendingQuery.where(
+        (m) => m.nextAttemptAt.isNull() | m.nextAttemptAt.isSmallerThanValue(now),
+      );
+    }
+    final pending = await pendingQuery.get();
 
     for (final row in pending) {
       final receipt = await _transport.sendMessage(
@@ -210,8 +215,13 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
             .write(MessagesCompanion(
               deliveryStatus: const Value('queued'),
               attempts: Value(attempts),
+              // Short retry: the recipient usually appears within moments
+              // of signing in; an hour-long trap was the "Queued until…"
+              // bug. Force-flush on connect/open bypasses even this.
               nextAttemptAt: Value(
-                DateTime.now().add(const Duration(hours: 1)).microsecondsSinceEpoch,
+                DateTime.now()
+                    .add(const Duration(seconds: 30))
+                    .microsecondsSinceEpoch,
               ),
             ));
       } else if (receipt.delivered) {
@@ -255,21 +265,127 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
   Future<int> syncInbox() async {
     final messages =
         await _transport.fetchOfflineMessages(currentUser.username);
+    return _ingestAll(messages);
+  }
+
+  /// Ingest one hub-pushed `message.new` frame immediately (no poll wait).
+  Future<bool> ingestHubMessage(Map<String, dynamic> event) async {
+    final raw = event['message'];
+    final item = raw is Map
+        ? raw.cast<String, dynamic>()
+        : event;
+    final id = '${item['id'] ?? event['message_id'] ?? ''}';
+    if (id.isEmpty) return false;
+    final message = OfflineMessage(
+      id: id,
+      senderUsername: '${item['sender_username'] ?? event['from'] ?? ''}',
+      groupId: (item['group_id'] as String?)?.nullIfEmpty,
+      encryptedPayload: '${item['ciphertext'] ?? item['text'] ?? ''}',
+      nonce: '${item['nonce'] ?? ''}',
+      createdAt: (item['created_at'] as num?)?.toInt() ?? 0,
+      clientMessageId: item['client_message_id'] as String?,
+      status: item['status'] as String?,
+    );
+    if (message.encryptedPayload.isEmpty) return false;
+    final acked = await _ingestAll([message]);
+    return acked > 0;
+  }
+
+  /// Apply a hub `message.status` frame: flip the sender's bubble from
+  /// Sent (✓) to Delivered (✓✓) the moment the recipient fetches.
+  Future<void> applyServerStatus(Map<String, dynamic> event) async {
+    final status = event['status'] as String?;
+    if (status == null || status.isEmpty) return;
+    final serverId = event['message_id']?.toString();
+    final clientId = event['client_message_id']?.toString();
+    final query = db.update(db.messages);
+    if (serverId != null && serverId.isNotEmpty) {
+      query.where((m) => m.serverMessageId.equals(serverId));
+    } else if (clientId != null && clientId.isNotEmpty) {
+      query.where((m) => m.clientMessageId.equals(clientId));
+    } else {
+      return;
+    }
+    await query.write(MessagesCompanion(deliveryStatus: Value(status)));
+  }
+
+  final Map<String, String> _deltaCursors = <String, String>{};
+
+  /// Lightweight incremental delta for an open conversation (2.5s poll):
+  /// only rows newer than the last server id seen, deduplicated by id.
+  Future<int> pollConversationDelta(String peer) async {
+    var cursor = _deltaCursors[peer];
+    if (cursor == null) {
+      final latest = await (db.select(db.messages)
+            ..where((m) => m.peerUsername.equals(peer))
+            ..where((m) => m.serverMessageId.isNotNull())
+            ..orderBy(<OrderingTerm Function(Messages)>[
+              (m) => OrderingTerm.desc(m.createdAt),
+            ])
+            ..limit(1))
+          .getSingleOrNull();
+      cursor = latest?.serverMessageId;
+    }
+    final messages = await _transport.fetchConversationMessages(
+      peer,
+      afterId: cursor,
+    );
+    if (messages.isEmpty) return 0;
+    final ingested = await _ingestAll(messages);
+    _deltaCursors[peer] = messages.last.id;
+    return ingested;
+  }
+
+  Future<int> _ingestAll(List<OfflineMessage> messages) async {
     final acked = <String>[];
     for (final message in messages) {
+      if (await _ingestOne(message)) acked.add(message.id);
+    }
+    if (acked.isNotEmpty) {
+      await _transport.acknowledgeMessages(acked);
+    }
+    return acked.length;
+  }
+
+  /// Returns true when [message] was ingested (or already known) and is
+  /// safe to ACK; false keeps the envelope for a later retry.
+  Future<bool> _ingestOne(OfflineMessage message) async {
       final already = await (db.select(db.offlineInbox)
             ..where((o) => o.serverId.equals(message.id)))
           .get();
       if (already.isNotEmpty) {
-        acked.add(message.id);
-        continue;
+        return true;
+      }
+      // Own sent message echoed back by a conversation delta: correlate
+      // by client id, stamp the server id, and never duplicate the row.
+      final cid = message.clientMessageId;
+      if (cid != null && cid.isNotEmpty) {
+        final mine = await (db.select(db.messages)
+              ..where((m) => m.clientMessageId.equals(cid)))
+            .getSingleOrNull();
+        if (mine != null && mine.role == 'sender') {
+          await (db.update(db.messages)
+                ..where((m) => m.id.equals(mine.id)))
+              .write(MessagesCompanion(
+            serverMessageId: Value(message.id),
+            deliveryStatus: Value(message.status ?? mine.deliveryStatus),
+          ));
+          return true;
+        }
       }
       String plaintext;
       try {
         plaintext = await _decrypt(message.encryptedPayload);
       } on Object {
-        // Keep the envelope for a later retry; never ACK undecryptable data.
-        continue;
+        // Notification quick-replies arrive as documented plaintext
+        // ('plain-reply' nonce, sent from the recipient's background
+        // isolate rate-limit-free reply action). Everything else that
+        // fails decryption stays unacked for a later retry.
+        if (message.nonce == 'plain-reply') {
+          plaintext = message.encryptedPayload;
+        } else {
+          return false;
+        }
       }
       // Edit packets update the original bubble in place (no new bubble).
       final editTarget = editPacketTarget(plaintext);
@@ -292,8 +408,7 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
             ));
           }
         }
-        acked.add(message.id);
-        continue;
+        return true;
       }
       final incoming = unwrapIncoming(plaintext);
       final now = DateTime.now().microsecondsSinceEpoch;
@@ -325,12 +440,75 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
               replyToSnippet: Value(incoming.replyToSnippet),
             ),
           );
-      acked.add(message.id);
+      return true;
+  }
+
+  /// Direct conversations for the Messages inbox, most recently active
+  /// first (`last_message_at DESC`). Any sent or received DM creates a
+  /// row here, so the inbox never shows an empty placeholder once the
+  /// user has chatted with anyone.
+  Stream<List<LocalConversation>> watchConversations() {
+    final query = select(db.messages)
+      ..where((m) => m.groupId.isNull())
+      ..orderBy(<OrderingTerm Function(Messages)>[
+        (m) => OrderingTerm.desc(m.createdAt),
+      ]);
+    return query.watch().map((rows) => summarizeConversations(rows));
+  }
+
+  /// Group [rows] (any order) into per-peer summaries sorted by recency.
+  /// Pure and static so ordering/preview logic is unit-testable.
+  static List<LocalConversation> summarizeConversations(List<DbMessage> rows) {
+    final byPeer = <String, List<DbMessage>>{};
+    for (final row in rows) {
+      final peer = row.peerUsername ?? '';
+      if (peer.isEmpty) continue;
+      byPeer.putIfAbsent(peer, () => <DbMessage>[]).add(row);
     }
-    if (acked.isNotEmpty) {
-      await _transport.acknowledgeMessages(acked);
+    final result = <LocalConversation>[];
+    for (final entry in byPeer.entries) {
+      final msgs = List<DbMessage>.of(entry.value)
+        ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+      var unread = 0;
+      for (var i = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i].role == 'receiver') {
+          unread++;
+        } else {
+          break;
+        }
+      }
+      final recent = msgs.length <= 3 ? msgs : msgs.sublist(msgs.length - 3);
+      result.add(LocalConversation(
+        peerUsername: entry.key,
+        lastMessageAtMicros: msgs.last.createdAt,
+        lastMessage: previewLineOf(msgs.last.content),
+        previewLines: recent.map((m) => previewLineOf(m.content)).toList(),
+        unreadCount: unread,
+      ));
     }
-    return acked.length;
+    return sortConversationsByRecency(result);
+  }
+
+  /// One-line, marker-free preview text for a stored message body.
+  static String previewLineOf(String content) {
+    final text = unwrapIncoming(content).content;
+    final mediaAt = text.indexOf('\ndata:image');
+    final head = mediaAt >= 0 ? text.substring(0, mediaAt) : text;
+    final oneLine = head.replaceAll('\n', ' ').trim();
+    return oneLine.isEmpty ? 'Attachment' : oneLine;
+  }
+
+  /// Recency ordering: newest activity first, deterministic tie-break.
+  static List<LocalConversation> sortConversationsByRecency(
+    List<LocalConversation> items,
+  ) {
+    final sorted = List<LocalConversation>.of(items)
+      ..sort((a, b) {
+        final byTime = b.lastMessageAtMicros.compareTo(a.lastMessageAtMicros);
+        if (byTime != 0) return byTime;
+        return a.peerUsername.toLowerCase().compareTo(b.peerUsername.toLowerCase());
+      });
+    return sorted;
   }
 
   /// Disappearing-messages enforcement: delete this conversation's rows
@@ -347,6 +525,29 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
     await db.delete(db.messages).go();
     await db.delete(db.offlineInbox).go();
   }
+}
+
+extension _NullableStringX on String? {
+  String? get nullIfEmpty => (this == null || this!.isEmpty) ? null : this;
+}
+
+/// One direct conversation in the Messages inbox (local projection).
+class LocalConversation {
+  const LocalConversation({
+    required this.peerUsername,
+    required this.lastMessageAtMicros,
+    required this.lastMessage,
+    required this.previewLines,
+    required this.unreadCount,
+  });
+
+  final String peerUsername;
+  final int lastMessageAtMicros;
+  final String lastMessage;
+
+  /// Up to the 3 most recent messages, oldest-to-newest, one per line.
+  final List<String> previewLines;
+  final int unreadCount;
 }
 
 class ConnectivityState {

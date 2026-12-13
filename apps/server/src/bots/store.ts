@@ -225,7 +225,7 @@ export async function resolveDbUserId(
   if (db && sub) {
     try {
       const row = await db
-        .prepare('SELECT id FROM users WHERE id = ? OR username = ? OR CAST(github_id AS TEXT) = ? LIMIT 1')
+        .prepare('SELECT id FROM users WHERE id = ? OR LOWER(username) = LOWER(?) OR CAST(github_id AS TEXT) = ? LIMIT 1')
         .bind(String(sub), String(sub), String(githubId ?? sub))
         .first<{ id: unknown }>();
       if (row?.id !== undefined && row?.id !== null) return String(row.id);

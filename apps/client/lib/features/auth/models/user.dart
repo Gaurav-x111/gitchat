@@ -11,6 +11,7 @@ class User {
     this.publicKey = '',
     this.mlkem768PublicKeyB64 = '',
     this.lastSeen,
+    this.online = false,
   });
 
   final int githubId;
@@ -20,6 +21,9 @@ class User {
   final String publicKey;
   final String mlkem768PublicKeyB64;
   final int? lastSeen;
+
+  /// Live presence from USER_HUB / `GET /users/:id` (best-effort).
+  final bool online;
 
   bool get pqEnabled => mlkem768PublicKeyB64.isNotEmpty;
 
@@ -32,7 +36,8 @@ class User {
         mlkem768PublicKeyB64: (json['mlkem768_public_key_b64'] ??
                 json['mlkem768PublicKeyB64']) as String? ??
             '',
-        lastSeen: json['last_seen'] as int?,
+        lastSeen: (json['last_seen'] as num?)?.toInt(),
+        online: json['online'] == true,
       );
 
   Map<String, dynamic> toJson() => {
@@ -53,6 +58,7 @@ class User {
     String? publicKey,
     String? mlkem768PublicKeyB64,
     int? lastSeen,
+    bool? online,
   }) =>
       User(
         githubId: githubId ?? this.githubId,
@@ -63,6 +69,7 @@ class User {
         mlkem768PublicKeyB64:
             mlkem768PublicKeyB64 ?? this.mlkem768PublicKeyB64,
         lastSeen: lastSeen ?? this.lastSeen,
+        online: online ?? this.online,
       );
 
   String get avatar => avatarUrl.isNotEmpty

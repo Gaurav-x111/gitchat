@@ -10,6 +10,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/github_avatar.dart';
 import '../../../core/widgets/github_token_dialog.dart';
 import '../../di/providers.dart';
+import '../../di/message_providers.dart' show presenceProvider;
 import '../../bots/bot_providers.dart';
 import '../../bots/widgets/bot_thread_tile.dart';
 import '../../chat/chat_prefs.dart';
@@ -663,6 +664,22 @@ class _ConversationTile extends ConsumerWidget {
   final AppColors colors;
   final VoidCallback onTap;
 
+  /// `HH:mm` for today, `d MMM` otherwise (empty when unknown).
+  static String _timestampOf(ConversationSummary item) {
+    if (item.lastMessageAtMicros <= 0) return '';
+    final dt = DateTime.fromMicrosecondsSinceEpoch(item.lastMessageAtMicros);
+    final now = DateTime.now();
+    String two(int n) => n.toString().padLeft(2, '0');
+    if (dt.year == now.year && dt.month == now.month && dt.day == now.day) {
+      return '${two(dt.hour)}:${two(dt.minute)}';
+    }
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    return '${dt.day} ${months[dt.month - 1]}';
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final pinnedSet = ref.watch(pinnedChatsProvider);
@@ -670,6 +687,13 @@ class _ConversationTile extends ConsumerWidget {
     final peerStatus =
         ref.watch(peerChatStatusProvider(item.username)).valueOrNull;
     final statusBadge = peerStatus?.badgeText ?? '';
+    final peerOnline =
+        ref.watch(presenceProvider).valueOrNull?[item.username.toLowerCase()]
+                ?.online ??
+            item.online;
+    final previews = item.previewLines.isNotEmpty
+        ? item.previewLines
+        : (item.lastMessage.isEmpty ? const <String>[] : [item.lastMessage]);
     return GestureDetector(
       onLongPress: () async {
         await ref.read(pinnedChatsProvider.notifier).toggle(item.username);
@@ -687,10 +711,30 @@ class _ConversationTile extends ConsumerWidget {
         ),
         leading: GestureDetector(
           onTap: () => showUserProfile(context, ref, item.username),
-          child: GithubAvatar(
-            username: item.username,
-            radius: 20,
-            backgroundColor: colors.bgElevated,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              GithubAvatar(
+                username: item.username,
+                radius: 20,
+                backgroundColor: colors.bgElevated,
+              ),
+              Positioned(
+                right: -1,
+                bottom: -1,
+                child: Container(
+                  width: 11,
+                  height: 11,
+                  decoration: BoxDecoration(
+                    color: peerOnline
+                        ? colors.statusOnline
+                        : colors.statusOffline,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: colors.bgCanvas, width: 2),
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
         title: GestureDetector(
@@ -704,25 +748,60 @@ class _ConversationTile extends ConsumerWidget {
             ),
           ),
         ),
-        subtitle: Text(
-          [
-            item.lastMessage.isEmpty ? 'No messages yet' : item.lastMessage,
-            if (statusBadge.isNotEmpty) statusBadge,
-          ].join('  ·  '),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(fontSize: 11, color: colors.textSecondary),
-        ),
-        trailing: Row(
+        // Line-by-line preview: up to 3 stacked lines, each recent
+        // message on its own clean line (not one truncated blob).
+        subtitle: previews.isEmpty
+            ? Text(
+                'No messages yet',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, color: colors.textSecondary),
+              )
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final line in previews.take(3))
+                    Text(
+                      line,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          fontSize: 11, color: colors.textSecondary),
+                    ),
+                  if (statusBadge.isNotEmpty)
+                    Text(
+                      statusBadge,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          fontSize: 11, color: colors.textSecondary),
+                    ),
+                ],
+              ),
+        trailing: Column(
           mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.end,
           children: [
-            if (isPinned) ...[
-              const Icon(Icons.push_pin, size: 14),
-              const SizedBox(width: 4),
-            ],
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (isPinned) ...[
+                  const Icon(Icons.push_pin, size: 14),
+                  const SizedBox(width: 4),
+                ],
+                if (_timestampOf(item).isNotEmpty)
+                  Text(
+                    _timestampOf(item),
+                    style: TextStyle(fontSize: 11, color: colors.textSecondary),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 4),
             item.unreadCount > 0
                 ? Badge(label: Text('${item.unreadCount}'))
-                : Icon(Icons.chevron_right, color: colors.textSecondary),
+                : Icon(Icons.chevron_right,
+                    size: 16, color: colors.textSecondary),
           ],
         ),
         onTap: onTap,

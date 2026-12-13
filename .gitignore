@@ -27,3 +27,4 @@ Gitignore rules
 # Local secrets
 .dev.vars*
 .env*
+apps/client/android/app/google-services.json

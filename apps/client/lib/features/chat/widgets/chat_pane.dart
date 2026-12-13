@@ -50,9 +50,59 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
   bool _showSearch = false;
   String _searchQuery = '';
   bool _pruneScheduled = false;
+  Timer? _deltaTimer;
+  StreamSubscription<Map<String, dynamic>>? _socketSub;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(_flushAndPoll());
+      // Fallback delta poll while this chat is open (mobile carrier
+      // WebSocket drops): deduped by server id in the repository.
+      _deltaTimer = Timer.periodic(
+        const Duration(milliseconds: 2500),
+        (_) => unawaited(_pollDelta()),
+      );
+      try {
+        _socketSub = ref.read(realtimeSocketProvider).events.listen((event) {
+          final type = event['type'];
+          if (type == 'message.new' || type == 'message.status') {
+            unawaited(_pollDelta());
+          }
+        });
+      } on Object catch (_) {
+        // Socket unavailable (tests/native-less): delta poll still runs.
+      }
+    });
+  }
+
+  Future<void> _flushAndPoll() async {
+    final repo = ref.read(chatRepositoryProvider).valueOrNull;
+    if (repo == null) return;
+    try {
+      await repo.flushOutgoing(force: true);
+      await repo.pollConversationDelta(widget.username);
+    } on Object catch (_) {
+      // Next periodic tick retries.
+    }
+  }
+
+  Future<void> _pollDelta() async {
+    final repo = ref.read(chatRepositoryProvider).valueOrNull;
+    if (repo == null) return;
+    try {
+      await repo.pollConversationDelta(widget.username);
+    } on Object catch (_) {
+      // Transient network failure: next tick retries.
+    }
+  }
 
   @override
   void dispose() {
+    _deltaTimer?.cancel();
+    _socketSub?.cancel();
     _controller.dispose();
     _scrollController.dispose();
     _searchController.dispose();
@@ -150,7 +200,6 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     final user = ref.watch(authNotifierProvider).user;
     final connectivity = ref.watch(connectivityProvider).valueOrNull ??
         const ConnectivityState();
-    final online = connectivity.isOnline;
     final peer = ref.watch(peerProvider(widget.username)).value;
     final allMessages =
         ref.watch(conversationMessagesProvider(widget.username)).valueOrNull ??
@@ -182,8 +231,8 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
 
     final content = Column(
       children: [
-        _header(context, colors, online, connectivity.error, peer, prefs,
-            peerStatus),
+        _header(context, colors, _peerIsOnline(peer), connectivity.error, peer,
+            prefs, peerStatus),
         Divider(height: 1, color: colors.borderSubtle),
         if (prefs.hasPinnedMessage) _pinnedBanner(context, colors, prefs),
         if (_showSearch) _searchBar(context, colors),
@@ -203,8 +252,14 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                       controller: _scrollController,
                       padding: const EdgeInsets.all(AppSpacing.lg),
                       itemCount: messages.length,
-                      itemBuilder: (context, index) =>
-                          _bubble(context, colors, messages[index], prefs),
+                      itemBuilder: (context, index) => _bubble(
+                        context,
+                        colors,
+                        messages[index],
+                        prefs,
+                        tight: index > 0 &&
+                            messages[index - 1].role == messages[index].role,
+                      ),
                     ),
             ],
           ),
@@ -221,7 +276,12 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
   }
 
   Widget _bubble(
-      BuildContext context, AppColors c, DbMessage message, ChatPrefs prefs) {
+    BuildContext context,
+    AppColors c,
+    DbMessage message,
+    ChatPrefs prefs, {
+    bool tight = false,
+  }) {
     final mine = message.role == 'sender';
     final status = mine ? message.deliveryStatus : '';
     final color = status == 'failed'
@@ -246,7 +306,9 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                 }
               : null,
           child: Container(
-            margin: const EdgeInsets.only(bottom: AppSpacing.sm),
+            // Consecutive same-sender lines stack tight (3dp); a turn
+            // change breathes (12dp).
+            margin: EdgeInsets.only(bottom: tight ? 3 : 12),
             padding: const EdgeInsets.all(AppSpacing.md),
             decoration: BoxDecoration(
               color: mine
@@ -322,15 +384,21 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                   Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(
-                        status == 'failed'
-                            ? Icons.error_outline
-                            : status == 'queued'
-                                ? Icons.schedule
-                                : Icons.check,
-                        size: 12,
-                        color: color,
-                      ),
+                      if (status == 'sent' || status == 'delivered')
+                        Text(
+                          status == 'delivered' ? '✓✓' : '✓',
+                          style: TextStyle(fontSize: 11, color: color),
+                        )
+                      else
+                        Icon(
+                          status == 'failed'
+                              ? Icons.error_outline
+                              : status == 'queued'
+                                  ? Icons.schedule
+                                  : Icons.check,
+                          size: 12,
+                          color: color,
+                        ),
                       const SizedBox(width: 4),
                       Flexible(
                         child: Text(
@@ -362,6 +430,14 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
         ),
       ),
     );
+  }
+
+  /// Live USER_HUB presence wins; fall back to the REST peer record.
+  bool _peerIsOnline(User? peer) {
+    final presence =
+        ref.watch(presenceProvider).valueOrNull?[widget.username.toLowerCase()];
+    if (presence != null) return presence.online;
+    return peer?.online ?? false;
   }
 
   Color colorsForStatus(AppColors c, String status) =>
@@ -417,7 +493,7 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                       Flexible(
                         child: Text(
                           online
-                              ? 'P2P Direct'
+                              ? 'Online'
                               : error ?? 'Offline · encrypted inbox',
                           overflow: TextOverflow.ellipsis,
                           style: Theme.of(context).textTheme.bodySmall,

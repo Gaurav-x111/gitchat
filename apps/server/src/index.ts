@@ -2,6 +2,7 @@
 import { Hono } from 'hono';
 import { registerBotRoutes, tryHandleBotAuthCallback } from './bots/routes';
 import { resolveDbUserId } from './bots/store';
+import { sendPushToUser } from './push';
 
 export interface Env {
   GITCHAT_D1: D1Database;
@@ -17,6 +18,10 @@ export interface Env {
   GITHUB_APP_PRIVATE_KEY?: string;
   GITHUB_APP_CLIENT_SECRET?: string;
   GITHUB_APP_CLIENT_ID?: string;
+  TURN_URLS?: string;
+  TURN_USERNAME?: string;
+  TURN_CREDENTIAL?: string;
+  FIREBASE_SERVICE_ACCOUNT_JSON?: string;
 }
 
 const app = new Hono<{Bindings: Env}>();
@@ -242,6 +247,7 @@ app.post('/auth/github', async (c) => {
           'ALTER TABLE users ADD COLUMN mlkem768_public_key_b64 TEXT',
           'ALTER TABLE users ADD COLUMN created_at INTEGER',
           'ALTER TABLE users ADD COLUMN github_access_token TEXT',
+          'ALTER TABLE users ADD COLUMN last_seen INTEGER',
         ];
         for (const sql of migrations) {
           try {
@@ -256,9 +262,9 @@ app.post('/auth/github', async (c) => {
         // or reported "GitHub token not stored". On re-auth the existing id
         // is preserved (not overwritten by the fresh uuid).
         await db.prepare(
-          'INSERT INTO users (id, github_id, username, avatar_url, github_access_token, created_at) VALUES (?, ?, ?, ?, ?, ?) ' +
-          'ON CONFLICT(github_id) DO UPDATE SET username=excluded.username, avatar_url=excluded.avatar_url, github_access_token=excluded.github_access_token'
-        ).bind(crypto.randomUUID(), user.id, user.login, user.avatar_url ?? null, accessToken, Date.now()).run();
+          'INSERT INTO users (id, github_id, username, avatar_url, github_access_token, created_at, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?) ' +
+          'ON CONFLICT(github_id) DO UPDATE SET username=excluded.username, avatar_url=excluded.avatar_url, github_access_token=excluded.github_access_token, last_seen=excluded.last_seen'
+        ).bind(crypto.randomUUID(), user.id, user.login, user.avatar_url ?? null, accessToken, Date.now(), Date.now()).run();
       }
     } catch (dbErr) {
       console.error('[auth/github] D1 upsert failed:', dbErr);
@@ -292,17 +298,18 @@ app.get('/auth/me', jwtAuthMiddleware, async (c) => {
   const githubId = jwtUser?.github_id != null ? String(jwtUser.github_id) : sub;
   const db = c.env.GITCHAT_D1 as D1Database | undefined;
   if (!db) return c.json({ user: { username: sub }, github_access_token: null });
-  const base = 'SELECT username, github_id, avatar_url FROM users WHERE username = ? OR CAST(github_id AS TEXT) = ? LIMIT 1';
-  let row: any = null;
-  try {
-    row = await db.prepare(base).bind(sub, githubId).first<any>();
-  } catch { /* table shape variant */ }
+  // Canonical lookup (id / github_id / LOWER(login)); a signed-in user
+  // with no row yet gets one upserted here so keys/presence/messaging
+  // never report them missing.
+  let row: any = await findUserByIdentifier(db, sub) ?? await findUserByIdentifier(db, githubId);
+  if (!row) row = await ensureUserRow(db, { githubId, username: sub });
+  await touchLastSeen(db, row?.id);
   let token: string | null = null;
   if (row) {
     try {
       const withToken = await db
-        .prepare('SELECT github_access_token FROM users WHERE username = ? OR CAST(github_id AS TEXT) = ? LIMIT 1')
-        .bind(sub, githubId)
+        .prepare('SELECT github_access_token FROM users WHERE id = ? LIMIT 1')
+        .bind(String(row.id))
         .first<any>();
       token = withToken?.github_access_token ? String(withToken.github_access_token) : null;
     } catch { token = null; }
@@ -311,8 +318,8 @@ app.get('/auth/me', jwtAuthMiddleware, async (c) => {
   if (row) {
     try {
       const withStatus = await db
-        .prepare('SELECT chat_status FROM users WHERE username = ? OR CAST(github_id AS TEXT) = ? LIMIT 1')
-        .bind(sub, githubId)
+        .prepare('SELECT chat_status FROM users WHERE id = ? LIMIT 1')
+        .bind(String(row.id))
         .first<any>();
       chatStatus = parseChatStatus(withStatus?.chat_status);
     } catch { chatStatus = null; }
@@ -382,6 +389,217 @@ app.get('/auth/chat-status/:username', jwtAuthMiddleware, async (c) => {
     chat_status: parseChatStatus(row?.chat_status),
   });
 });
+
+//! ---------- Canonical user resolution + real-time messaging/calls ----------
+//! One lookup everywhere: `id = ? OR CAST(github_id AS TEXT) = ? OR
+//! LOWER(username) = LOWER(?)`. The DB column is `username` (GitHub login);
+//! responses alias it as `login` for clients that speak in logins.
+const CANONICAL_USER_SQL =
+  'SELECT id, github_id, username, avatar_url, iroh_node_id, public_key, mlkem768_public_key_b64, last_seen, created_at FROM users ' +
+  'WHERE id = ? OR CAST(github_id AS TEXT) = ? OR LOWER(username) = LOWER(?) LIMIT 1';
+
+async function findUserByIdentifier(db: D1Database | undefined, identifier: unknown): Promise<any | null> {
+  const key = String(identifier ?? '').trim();
+  if (!db || !key) return null;
+  try {
+    return await db.prepare(CANONICAL_USER_SQL).bind(key, key, key).first<any>();
+  } catch {
+    try {
+      const row = await db.prepare('SELECT id, github_id, username, avatar_url FROM users WHERE id = ? OR CAST(github_id AS TEXT) = ? OR LOWER(username) = LOWER(?) LIMIT 1').bind(key, key, key).first<any>();
+      return row ?? null;
+    } catch { return null; }
+  }
+}
+
+async function resolveCaller(db: D1Database | undefined, c: any): Promise<any | null> {
+  const jwtUser = getJwtUser(c);
+  const sub = String(jwtUser?.sub ?? '');
+  const bySub = await findUserByIdentifier(db, sub);
+  if (bySub) return bySub;
+  const gh = jwtUser?.github_id != null ? await findUserByIdentifier(db, jwtUser.github_id) : null;
+  return gh;
+}
+
+async function touchLastSeen(db: D1Database | undefined, userId: unknown): Promise<void> {
+  if (!db || userId == null) return;
+  try { await db.prepare('UPDATE users SET last_seen = ? WHERE id = ?').bind(Date.now(), String(userId)).run(); } catch { /* column/table variant */ }
+}
+
+async function ensureUserRow(db: D1Database | undefined, opts: { githubId?: unknown; username: string; avatarUrl?: unknown }): Promise<any | null> {
+  if (!db || !opts.username) return null;
+  const existing = await findUserByIdentifier(db, opts.username);
+  if (existing) return existing;
+  const gh = Number(opts.githubId);
+  if (!Number.isFinite(gh) || gh <= 0) return null;
+  const now = Date.now();
+  const id = crypto.randomUUID();
+  try {
+    await db.prepare('INSERT OR IGNORE INTO users (id, github_id, username, avatar_url, last_seen, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .bind(id, gh, opts.username, opts.avatarUrl ?? null, now, now).run();
+    return await findUserByIdentifier(db, opts.username);
+  } catch { return null; }
+}
+
+async function hubPresence(env: Env, userId: string): Promise<{ online: boolean; last_seen: number | null }> {
+  try {
+    const stub = env.USER_HUB.get(env.USER_HUB.idFromName(userId));
+    const res = await stub.fetch('https://userhub/presence');
+    const body = (await res.json().catch(() => null)) as any;
+    if (body && typeof body.online === 'boolean') {
+      return { online: body.online, last_seen: typeof body.last_seen === 'number' ? body.last_seen : null };
+    }
+  } catch { /* fake hub / DO unavailable: fall back to last_seen */ }
+  return { online: false, last_seen: null };
+}
+
+async function userView(env: Env, db: D1Database | undefined, row: any): Promise<Record<string, unknown>> {
+  const presence = row?.id ? await hubPresence(env, String(row.id)) : { online: false, last_seen: null };
+  const lastSeenRaw = presence.last_seen ?? (row?.last_seen != null ? Number(row.last_seen) : null);
+  const recent = lastSeenRaw != null && Date.now() - lastSeenRaw < 60_000;
+  return {
+    id: row.id,
+    github_id: row.github_id,
+    username: row.username,
+    login: row.username,
+    avatar_url: row.avatar_url ?? null,
+    iroh_node_id: row.iroh_node_id ?? '',
+    public_key: row.public_key ?? '',
+    x25519_public_key_b64: row.public_key ?? '',
+    mlkem768_public_key_b64: row.mlkem768_public_key_b64 ?? '',
+    pq_ready: Boolean(row.mlkem768_public_key_b64),
+    has_e2e_key: Boolean(row.public_key),
+    online: presence.online || recent,
+    last_seen: lastSeenRaw,
+  };
+}
+
+async function notifyHub(env: Env, userId: unknown, payload: Record<string, unknown>): Promise<number> {
+  if (!env?.USER_HUB || userId == null || userId === '') return 0;
+  try {
+    const stub = env.USER_HUB.get(env.USER_HUB.idFromName(String(userId)));
+    const res = await stub.fetch('https://userhub/notify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const body = (await res.json().catch(() => null)) as any;
+    return typeof body?.delivered === 'number' ? body.delivered : 0;
+  } catch { return 0; }
+}
+
+/// Fire-and-forget HIGH-priority data push; never fails the parent request.
+function pushToUserDevices(
+  c: any,
+  userId: unknown,
+  data: Record<string, unknown>,
+  ttl: string,
+): void {
+  try {
+    const db = c.env.GITCHAT_D1 as D1Database | undefined;
+    const pending = sendPushToUser(c.env, db, userId, data, { ttl }).catch((err) => {
+      console.warn('[push] send failed:', String(err));
+    });
+    try {
+      c.executionCtx.waitUntil(pending);
+    } catch {
+      void pending;
+    }
+  } catch {
+    // Push is strictly best-effort.
+  }
+}
+
+let realtimeSchemaReady = false;
+async function ensureRealtimeSchema(db: D1Database | undefined): Promise<void> {
+  if (!db || realtimeSchemaReady) return;
+  try {
+    await db.prepare(`CREATE TABLE IF NOT EXISTS messages (
+      id TEXT PRIMARY KEY, client_message_id TEXT, sender_id TEXT,
+      sender_username TEXT NOT NULL DEFAULT '', recipient_id TEXT,
+      recipient_username TEXT NOT NULL DEFAULT '', group_id TEXT,
+      ciphertext TEXT NOT NULL DEFAULT '', nonce TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL DEFAULT 'msg', status TEXT NOT NULL DEFAULT 'sent',
+      created_at INTEGER NOT NULL, delivered_at INTEGER)`).run();
+    await db.prepare(`CREATE TABLE IF NOT EXISTS pending_calls (
+      id TEXT PRIMARY KEY, caller_id TEXT, caller_username TEXT NOT NULL DEFAULT '',
+      callee_id TEXT, callee_username TEXT NOT NULL DEFAULT '',
+      room_id TEXT NOT NULL DEFAULT '', is_video INTEGER NOT NULL DEFAULT 0,
+      invite_payload TEXT NOT NULL DEFAULT '{}', offer_sdp TEXT,
+      created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)`).run();
+    await db.prepare(`CREATE TABLE IF NOT EXISTS device_tokens (user_id TEXT NOT NULL, token TEXT NOT NULL, platform TEXT NOT NULL DEFAULT 'android', updated_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (user_id, token))`).run();
+    await db.prepare('CREATE INDEX IF NOT EXISTS idx_device_tokens_user ON device_tokens(user_id)').run();
+    realtimeSchemaReady = true;
+  } catch { /* dev DB without DDL rights: migration 0006 covers prod */ }
+}
+
+function messageView(row: any): Record<string, unknown> {
+  return {
+    id: row.id,
+    client_message_id: row.client_message_id ?? null,
+    sender_id: row.sender_id ?? null,
+    sender_username: row.sender_username ?? '',
+    sender_login: row.sender_username ?? '',
+    recipient_id: row.recipient_id ?? null,
+    recipient_username: row.recipient_username ?? '',
+    group_id: row.group_id ?? null,
+    ciphertext: row.ciphertext ?? '',
+    nonce: row.nonce ?? '',
+    kind: row.kind ?? 'msg',
+    status: row.status ?? 'sent',
+    created_at: row.created_at,
+    delivered_at: row.delivered_at ?? null,
+  };
+}
+
+/// Flush queued mail for [me]: queued rows addressed by username (recipient
+/// signed in after they were sent) and any still-'sent' rows become
+/// 'delivered'; each sender's hub gets a message.status delivered frame.
+async function flushQueuedForUser(env: Env, db: D1Database, me: any): Promise<number> {
+  await ensureRealtimeSchema(db);
+  const now = Date.now();
+  let rows: any[] = [];
+  try {
+    const res = await db.prepare(
+      `SELECT * FROM messages WHERE status IN ('sent', 'queued')
+       AND (recipient_id = ? OR (recipient_id IS NULL AND LOWER(recipient_username) = LOWER(?)))
+       ORDER BY created_at ASC, id ASC LIMIT 200`,
+    ).bind(String(me.id), String(me.username)).all<any>();
+    rows = (res as any).results ?? [];
+  } catch { return 0; }
+  let flushed = 0;
+  for (const row of rows) {
+    try {
+      await db.prepare('UPDATE messages SET status = ?, recipient_id = ?, delivered_at = ? WHERE id = ?')
+        .bind('delivered', String(me.id), now, row.id).run();
+      flushed++;
+      if (row.sender_id) {
+        await notifyHub(env, row.sender_id, {
+          type: 'message.status', message_id: row.id,
+          client_message_id: row.client_message_id ?? null,
+          status: 'delivered', from: me.username, to: row.sender_username,
+        });
+      }
+    } catch { /* keep flushing the rest */ }
+  }
+  return flushed;
+}
+
+async function fanPresence(env: Env, db: D1Database, me: any, online: boolean): Promise<void> {
+  try {
+    await ensureRealtimeSchema(db);
+    const res = await db.prepare(
+      `SELECT DISTINCT CASE WHEN sender_id = ? THEN recipient_id ELSE sender_id END AS peer_id
+       FROM messages WHERE sender_id = ? OR recipient_id = ? LIMIT 100`,
+    ).bind(String(me.id), String(me.id), String(me.id)).all<any>();
+    const peers = ((res as any).results ?? []).map((r: any) => r.peer_id).filter(Boolean);
+    for (const pid of peers) {
+      await notifyHub(env, pid, {
+        type: 'presence', user_id: String(me.id), login: me.username,
+        username: me.username, online, last_seen: Date.now(),
+      });
+    }
+  } catch { /* presence fan-out is best-effort */ }
+}
 
 //! ---------- Protected routes (JWT required in production; X-User-Id fallback in mock) ----------
 app.use('/inbox', jwtAuthMiddleware);
@@ -1027,28 +1245,401 @@ app.get('/github/following', jwtAuthMiddleware, async (c) => {
     }),
   });
 });
-//! ---------- Node Registration ----------
-app.put('/users/node', async (c) => {
-  const body = await c.req.json();
-  return c.json({ success: true });
+//! ---------- Node Registration (real: persist iroh node + E2EE keys) ----------
+app.put('/users/node', jwtAuthMiddleware, async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  const body = await c.req.json().catch(() => ({}));
+  const me = await resolveCaller(db, c);
+  if (!db || !me) return c.json({ success: true });
+  const nodeId = body?.iroh_node_id != null ? String(body.iroh_node_id) : null;
+  const pub = body?.x25519_public_key_b64 ?? body?.public_key ?? null;
+  const pq = body?.mlkem768_public_key_b64 ?? null;
+  try {
+    await db.prepare(
+      'UPDATE users SET iroh_node_id = COALESCE(?, iroh_node_id), public_key = COALESCE(?, public_key), mlkem768_public_key_b64 = COALESCE(?, mlkem768_public_key_b64), last_seen = ? WHERE id = ?',
+    ).bind(nodeId, pub != null ? String(pub) : null, pq != null ? String(pq) : null, Date.now(), String(me.id)).run();
+  } catch { /* table shape variant */ }
+  return c.json({ success: true, user: await userView(c.env, db, { ...me, iroh_node_id: nodeId ?? me.iroh_node_id, public_key: pub ?? me.public_key, mlkem768_public_key_b64: pq ?? me.mlkem768_public_key_b64 }) });
 });
 
-//! ---------- User Lookup ----------
-app.get('/users/:username', async (c) => {
-  return c.json({ error: 'Not implemented' }, 501);
+//! ---------- Canonical user lookup: id | github_id | LOWER(login) ----------
+app.get('/users/:identifier', jwtAuthMiddleware, async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  const row = await findUserByIdentifier(db, c.req.param('identifier'));
+  if (!row) return c.json({ error: 'User not found' }, 404);
+  return c.json({ user: await userView(c.env, db, row) });
 });
 
-//! ---------- Inbox Operations ----------
-app.post('/inbox', async (c) => {
-  return c.json({ success: true, id: 'msg-1' }, 201);
+app.get('/keys/:identifier', jwtAuthMiddleware, async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  const row = await findUserByIdentifier(db, c.req.param('identifier'));
+  if (!row) return c.json({ error: 'User not found' }, 404);
+  const v = await userView(c.env, db, row);
+  return c.json({
+    username: v.username, login: v.login, github_id: v.github_id,
+    public_key: v.public_key, x25519_public_key_b64: v.x25519_public_key_b64,
+    mlkem768_public_key_b64: v.mlkem768_public_key_b64,
+    iroh_node_id: v.iroh_node_id, pq_ready: v.pq_ready, has_e2e_key: v.has_e2e_key,
+  });
 });
 
-app.get('/inbox', async (c) => {
-  return c.json({ records: [] });
+//! ---------- FCM device tokens (background push registration) ----------
+app.post('/devices/token', jwtAuthMiddleware, async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  const body = await c.req.json().catch(() => ({}));
+  const token = String(body?.token ?? '').trim();
+  if (!token) return c.json({ error: 'Missing token' }, 400);
+  const platform = String(body?.platform ?? 'android').slice(0, 32);
+  const jwtUser = getJwtUser(c);
+  const me = (await resolveCaller(db, c))
+    ?? await ensureUserRow(db, { githubId: jwtUser?.github_id, username: String(jwtUser?.sub ?? '') });
+  if (!db || !me) return c.json({ error: 'User not found' }, 404);
+  await ensureRealtimeSchema(db);
+  await db.prepare(
+    'INSERT INTO device_tokens (user_id, token, platform, updated_at) VALUES (?, ?, ?, datetime(\'now\')) ' +
+    'ON CONFLICT(user_id, token) DO UPDATE SET platform = excluded.platform, updated_at = excluded.updated_at',
+  ).bind(String(me.id), token, platform).run();
+  return c.json({ ok: true });
 });
 
-app.delete('/inbox/ack', async (c) => {
-  return c.json({ success: true, removed: 0 });
+app.delete('/devices/token', jwtAuthMiddleware, async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  const body = await c.req.json().catch(() => ({}));
+  const token = String(body?.token ?? '').trim();
+  if (!token) return c.json({ error: 'Missing token' }, 400);
+  const me = await resolveCaller(db, c) ?? await findUserByIdentifier(db, getJwtUser(c)?.sub);
+  if (!db || !me) return c.json({ ok: true });
+  await ensureRealtimeSchema(db);
+  await db.prepare('DELETE FROM device_tokens WHERE user_id = ? AND token = ?')
+    .bind(String(me.id), token).run();
+  return c.json({ ok: true });
+});
+
+//! ---------- Messages: stored 'sent' (or 'queued' pre-sign-in), pushed now ----------
+async function storeMessage(c: any, body: any): Promise<any> {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  await ensureRealtimeSchema(db);
+  const recipientKey = body?.recipient_username ?? body?.recipient_id ?? body?.to ?? body?.recipient;
+  const me = await resolveCaller(db, c);
+  const senderUsername = String(me?.username ?? body?.sender_username ?? body?.sender_login ?? getJwtUser(c)?.sub ?? '');
+  const recipient = recipientKey != null ? await findUserByIdentifier(db, recipientKey) : null;
+  const now = Date.now();
+  const id = crypto.randomUUID();
+  const status = recipient ? 'sent' : 'queued';
+  const ciphertext = String(body?.ciphertext ?? body?.text ?? body?.body ?? '');
+  const row = {
+    id, client_message_id: body?.client_message_id ?? null,
+    sender_id: me?.id ?? null, sender_username: senderUsername,
+    recipient_id: recipient?.id ?? null,
+    recipient_username: String(recipient?.username ?? recipientKey ?? ''),
+    group_id: body?.group_id ?? null, ciphertext,
+    nonce: String(body?.nonce ?? ''), kind: String(body?.kind ?? 'msg'),
+    status, created_at: now, delivered_at: null,
+  };
+  if (db) {
+    await db.prepare(
+      'INSERT INTO messages (id, client_message_id, sender_id, sender_username, recipient_id, recipient_username, group_id, ciphertext, nonce, kind, status, created_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).bind(row.id, row.client_message_id, row.sender_id, row.sender_username, row.recipient_id, row.recipient_username, row.group_id, row.ciphertext, row.nonce, row.kind, row.status, row.created_at, row.delivered_at).run();
+  }
+  let recipientOnline = false;
+  if (recipient) {
+    const delivered = await notifyHub(c.env, recipient.id, { type: 'message.new', message: messageView(row) });
+    recipientOnline = delivered > 0;
+  }
+  // Wake the recipient's devices (data-only, HIGH priority, 4-week TTL):
+  // the client renders a heads-up notification with inline reply from
+  // this payload even while backgrounded/killed.
+  if (recipient) {
+    pushToUserDevices(c, recipient.id, {
+      type: 'message.new',
+      messageId: row.id,
+      senderId: me?.id != null ? String(me.id) : senderUsername,
+      senderLogin: senderUsername,
+      senderAvatar: me?.avatar_url ?? '',
+      preview: String(body?.preview ?? ''),
+      createdAt: String(now),
+    }, '2419200s');
+  }
+  return { row, recipient, recipientOnline };
+}
+
+app.post('/messages', jwtAuthMiddleware, async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const { row, recipientOnline } = await storeMessage(c, body);
+  return c.json({ ok: true, message: messageView(row), recipient_online: recipientOnline }, 201);
+});
+
+app.get('/messages/:peer', jwtAuthMiddleware, async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  await ensureRealtimeSchema(db);
+  const me = await resolveCaller(db, c);
+  const peer = await findUserByIdentifier(db, c.req.param('peer'));
+  const meId = me?.id != null ? String(me.id) : '';
+  const peerId = peer?.id != null ? String(peer.id) : '';
+  if (me) await flushQueuedForUser(c.env, db as D1Database, me);
+  const after = String(c.req.query('after') ?? '');
+  let rows: any[] = [];
+  if (db && (meId || peerId)) {
+    try {
+      let sql = `SELECT * FROM messages WHERE (
+        (sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)
+        OR (LOWER(sender_username) = LOWER(?) AND LOWER(recipient_username) = LOWER(?))
+        OR (LOWER(sender_username) = LOWER(?) AND LOWER(recipient_username) = LOWER(?)))`;
+      const args: unknown[] = [
+        meId, peerId, peerId, meId,
+        me?.username ?? '', peer?.username ?? c.req.param('peer'),
+        peer?.username ?? c.req.param('peer'), me?.username ?? '',
+      ];
+      if (after) {
+        // rowid is monotonic with insertion order; created_at ties (same
+        // millisecond) would make a (created_at, id) cursor skip/dup rows
+        // because ids are random UUIDs.
+        const cursor = await db.prepare('SELECT rowid AS rid FROM messages WHERE id = ? LIMIT 1').bind(after).first<any>();
+        if (cursor) {
+          sql += ' AND rowid > ?';
+          args.push(cursor.rid);
+        } else {
+          sql += ' AND id != ?';
+          args.push(after);
+        }
+      }
+      sql += ' ORDER BY rowid ASC LIMIT 200';
+      const res = await db.prepare(sql).bind(...args).all<any>();
+      rows = (res as any).results ?? [];
+    } catch { rows = []; }
+  }
+  return c.json({ messages: rows.map(messageView), peer: peer ? await userView(c.env, db, peer) : null });
+});
+
+app.get('/conversations', jwtAuthMiddleware, async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  await ensureRealtimeSchema(db);
+  const me = await resolveCaller(db, c) ?? await findUserByIdentifier(db, c.req.query('username') ?? '');
+  if (!db || !me) return c.json({ conversations: [] });
+  await flushQueuedForUser(c.env, db, me);
+  let rows: any[] = [];
+  try {
+    const res = await db.prepare(
+      `SELECT * FROM messages WHERE sender_id = ? OR recipient_id = ?
+       ORDER BY created_at DESC, id DESC LIMIT 500`,
+    ).bind(String(me.id), String(me.id)).all<any>();
+    rows = (res as any).results ?? [];
+  } catch { rows = []; }
+  const byPeer = new Map<string, any>();
+  for (const row of rows) {
+    const isMine = String(row.sender_id) === String(me.id);
+    const peerId = isMine ? row.recipient_id : row.sender_id;
+    const peerName = isMine ? row.recipient_username : row.sender_username;
+    const key = String(peerId ?? peerName ?? '').toLowerCase();
+    if (!key) continue;
+    const entry = byPeer.get(key) ?? { peerId, peerName, last: row, lines: [] as any[], unread: 0 };
+    if (entry.lines.length < 3) entry.lines.push(row);
+    if (!isMine && row.status === 'delivered') entry.unread += 0; // read-state is client-owned; kept for API shape
+    byPeer.set(key, entry);
+  }
+  const conversations: any[] = [];
+  for (const entry of byPeer.values()) {
+    const peerRow = entry.peerId ? await findUserByIdentifier(db, entry.peerId) : null;
+    conversations.push({
+      username: entry.peerName, login: entry.peerName,
+      peer_id: entry.peerId ?? null,
+      last_message: String(entry.last.ciphertext ?? ''),
+      last_message_at: entry.last.created_at,
+      updated_at: new Date(entry.last.created_at).toISOString(),
+      unread_count: entry.unread,
+      recent_messages: entry.lines.map(messageView),
+      online: peerRow ? (await userView(c.env, db, peerRow)).online : false,
+      last_seen: peerRow?.last_seen ?? null,
+    });
+  }
+  conversations.sort((a, b) => Number(b.last_message_at) - Number(a.last_message_at));
+  return c.json({ conversations });
+});
+
+//! ---------- Inbox Operations (legacy encrypted-inbox compat over /messages) ----------
+app.post('/inbox', jwtAuthMiddleware, async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const { row, recipientOnline } = await storeMessage(c, body);
+  return c.json({ success: true, ok: true, id: row.id, message_id: row.id, message: messageView(row), recipient_online: recipientOnline }, 201);
+});
+
+app.get('/inbox', jwtAuthMiddleware, async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  await ensureRealtimeSchema(db);
+  const me = await resolveCaller(db, c) ?? await findUserByIdentifier(db, c.req.query('username') ?? '');
+  if (!db || !me) return c.json({ records: [], messages: [] });
+  await flushQueuedForUser(c.env, db, me);
+  let rows: any[] = [];
+  try {
+    const res = await db.prepare(
+      `SELECT * FROM messages WHERE recipient_id = ? ORDER BY created_at ASC, id ASC LIMIT 200`,
+    ).bind(String(me.id)).all<any>();
+    rows = (res as any).results ?? [];
+  } catch { rows = []; }
+  return c.json({ records: rows.map(messageView), messages: rows.map(messageView) });
+});
+
+app.delete('/inbox/ack', jwtAuthMiddleware, async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  await ensureRealtimeSchema(db);
+  const body = await c.req.json().catch(() => ({}));
+  const ids: string[] = Array.isArray(body?.ids) ? body.ids.map(String) : [];
+  let removed = 0;
+  if (db) {
+    for (const id of ids) {
+      try {
+        const r = await db.prepare('DELETE FROM messages WHERE id = ?').bind(id).run();
+        removed += Number((r as any)?.meta?.changes ?? 0);
+      } catch { /* ignore */ }
+    }
+  }
+  return c.json({ success: true, removed });
+});
+
+//! ---------- Calls: ICE config, pending invites (45s), canonical signaling ----------
+function iceServersFor(env: Env): Array<Record<string, unknown>> {
+  const servers: Array<Record<string, unknown>> = [
+    { urls: ['stun:stun.l.google.com:19302'] },
+    { urls: ['stun:stun.cloudflare.com:3478'] },
+  ];
+  const extra = String(env.TURN_URLS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const urls: string[] = [];
+  for (const u of extra) {
+    urls.push(u);
+    // Derive TCP/TLS variants for plain turn: URLs so mobile NATs on
+    // blocked UDP ports can fall back to TCP 443 relaying.
+    if (u.startsWith('turn:') && !u.includes('transport=')) {
+      urls.push(`${u}?transport=tcp`);
+    }
+  }
+  if (urls.length > 0) {
+    const entry: Record<string, unknown> = { urls };
+    if (env.TURN_USERNAME) entry.username = env.TURN_USERNAME;
+    if (env.TURN_CREDENTIAL) entry.credential = env.TURN_CREDENTIAL;
+    servers.push(entry);
+  }
+  return servers;
+}
+
+app.get('/calls/ice-servers', jwtAuthMiddleware, async (c) => {
+  return c.json({ ok: true, iceServers: iceServersFor(c.env) });
+});
+
+app.get('/calls/pending', jwtAuthMiddleware, async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  await ensureRealtimeSchema(db);
+  const me = await resolveCaller(db, c);
+  if (!db || !me) return c.json({ ok: true, calls: [] });
+  const now = Date.now();
+  let rows: any[] = [];
+  try {
+    await db.prepare('DELETE FROM pending_calls WHERE expires_at <= ?').bind(now).run();
+  } catch { /* best-effort sweep */ }
+  try {
+    const res = await db.prepare(
+      'SELECT * FROM pending_calls WHERE callee_id = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 20',
+    ).bind(String(me.id), now).all<any>();
+    rows = (res as any).results ?? [];
+  } catch { rows = []; }
+  const calls = rows.map((r: any) => {
+    let payload: any = {};
+    try { payload = JSON.parse(r.invite_payload || '{}'); } catch { payload = {}; }
+    return {
+      id: r.id, caller: r.caller_username, caller_id: r.caller_id,
+      callee: r.callee_username, room_id: r.room_id,
+      video: Boolean(r.is_video), is_video: Boolean(r.is_video),
+      offer_sdp: r.offer_sdp ?? payload?.sdp ?? null,
+      payload, created_at: r.created_at, expires_at: r.expires_at,
+    };
+  });
+  return c.json({ ok: true, calls });
+});
+
+app.post('/calls/signal', jwtAuthMiddleware, async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  await ensureRealtimeSchema(db);
+  const body = await c.req.json().catch(() => ({}));
+  const type = String(body?.type ?? '');
+  const allowed = ['call.invite', 'call.ringing', 'call.accept', 'call.reject', 'call.offer', 'call.answer', 'call.ice', 'call.hangup'];
+  if (!allowed.includes(type)) return c.json({ error: 'Unknown signaling type' }, 400);
+  const me = await resolveCaller(db, c);
+  const toKey = body?.to ?? body?.callee ?? body?.recipient_username;
+  const peer = toKey != null ? await findUserByIdentifier(db, toKey) : null;
+  if (!peer) return c.json({ error: 'Callee not found' }, 404);
+  const now = Date.now();
+  const roomId = String(body?.room_id ?? body?.roomId ?? `${me?.username ?? 'caller'}-${peer.username}`);
+  const payload: Record<string, unknown> = {
+    type, from: me?.username ?? body?.from ?? '',
+    from_id: me?.id ?? null, to: peer.username, to_id: peer.id,
+    room_id: roomId, roomId, video: Boolean(body?.video ?? body?.is_video),
+    sdp: body?.sdp ?? null, candidate: body?.candidate ?? null,
+    call_id: body?.call_id ?? null,
+  };
+  let callId = body?.call_id != null ? String(body.call_id) : null;
+  if (db && me) {
+    try {
+      if (type === 'call.invite') {
+        callId = crypto.randomUUID();
+        payload.call_id = callId;
+        await db.prepare(
+          'INSERT INTO pending_calls (id, caller_id, caller_username, callee_id, callee_username, room_id, is_video, invite_payload, offer_sdp, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ).bind(callId, String(me.id), me.username, String(peer.id), peer.username, roomId, payload.video ? 1 : 0, JSON.stringify(payload), body?.sdp ?? null, now, now + 45_000).run();
+      } else if (type === 'call.offer' && body?.sdp) {
+        if (callId) {
+          await db.prepare('UPDATE pending_calls SET offer_sdp = ? WHERE id = ? AND callee_id = ?').bind(String(body.sdp), callId, String(peer.id)).run();
+        }
+      } else if (type === 'call.reject' || type === 'call.hangup' || type === 'call.accept') {
+        if (callId) {
+          await db.prepare('DELETE FROM pending_calls WHERE id = ?').bind(callId).run();
+        }
+      }
+    } catch { /* signaling still forwards over the hub */ }
+  }
+  const delivered = await notifyHub(c.env, peer.id, payload);
+  // Lock-screen wake-up: invites ring immediately (30s TTL), hangup /
+  // reject dismiss a ringing overlay on the callee's device.
+  if (type === 'call.invite') {
+    pushToUserDevices(c, peer.id, {
+      type: 'call.invite',
+      callId: callId ?? '',
+      callerId: me?.id != null ? String(me.id) : '',
+      callerLogin: me?.username ?? '',
+      callerAvatar: me?.avatar_url ?? '',
+      isVideo: String(Boolean(payload.video)),
+      sdpOffer: body?.sdp != null ? String(body.sdp) : '',
+    }, '30s');
+  } else if (type === 'call.hangup' || type === 'call.reject') {
+    pushToUserDevices(c, peer.id, {
+      type: 'call.ended',
+      callId: callId ?? String(body?.call_id ?? ''),
+    }, '30s');
+  }
+  return c.json({ ok: true, delivered, call_id: callId, room_id: roomId });
+});
+
+//! ---------- Persistent per-user realtime socket: GET /ws?token= ----------
+//! Worker authenticates, flushes queued mail, marks presence, fans
+//! presence to recent peers, then forwards the upgrade to USER_HUB.
+app.get('/ws', jwtAuthMiddleware, async (c) => {
+  if (c.req.header('Upgrade') !== 'websocket') {
+    return c.json({ error: 'Expected WebSocket upgrade' }, 426);
+  }
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  const me = await resolveCaller(db, c);
+  const userId = me ? String(me.id) : String(getJwtUser(c)?.sub ?? 'unknown');
+  const login = me?.username ?? String(getJwtUser(c)?.sub ?? '');
+  if (db && me) {
+    await ensureRealtimeSchema(db);
+    await touchLastSeen(db, userId);
+    await flushQueuedForUser(c.env, db, me).catch(() => 0);
+    void fanPresence(c.env, db, me, true);
+  }
+  const stub = c.env.USER_HUB.get(c.env.USER_HUB.idFromName(userId));
+  const forwarded = new Request(
+    `https://userhub/ws?userId=${encodeURIComponent(userId)}&login=${encodeURIComponent(login)}`,
+    { headers: { Upgrade: 'websocket' } },
+  );
+  return stub.fetch(forwarded);
 });
 
 //! ---------- Group Operations ----------

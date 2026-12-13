@@ -1,12 +1,16 @@
 // apps/client/lib/features/di/message_providers.dart
 import 'dart:async';
 
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 export '../../engines/transport/chat_repository.dart';
+export '../../engines/transport/realtime_socket_service.dart';
 
+import '../../core/notifications/push_notification_service.dart';
 import '../../data/database/app_database_instance.dart';
 import '../../engines/transport/chat_repository.dart';
+import '../../engines/transport/realtime_socket_service.dart';
 import 'pq_providers.dart';
 import 'providers.dart';
 
@@ -34,13 +38,109 @@ final chatRepositoryProvider = FutureProvider<ChatRepository>((ref) async {
   // outbox in the background. InboxSyncService also ticks every 5s.
   unawaited(() async {
     try {
+      // Register this device's E2EE keys now (PUT /users/node) so peers
+      // stop seeing us as key-less sign-in limbo.
+      unawaited(ref
+          .read(pqIdentityProvider.future)
+          .then((_) {}, onError: (Object _) {}));
       await repository.syncInbox();
-      await repository.flushOutgoing();
+      await repository.flushOutgoing(force: true);
     } on Object catch (_) {
       // Retried by InboxSyncService ticks.
     }
   }());
   return repository;
+});
+
+/// Persistent USER_HUB socket service. Connects on auth-token load,
+/// heartbeats/reconnects internally, and routes `message.new` /
+/// `message.status` frames straight into the Drift repository.
+final realtimeSocketProvider = Provider<RealtimeSocketService>((ref) {
+  final client = ref.watch(dioClientProvider);
+  final service = RealtimeSocketService(
+    url: RealtimeSocketService.wsUrlFor(client.baseUrl),
+    tokenResolver: () {
+      final token = ref.read(authNotifierProvider).accessToken?.trim();
+      if (token != null && token.isNotEmpty) return token;
+      try {
+        return ref.read(sharedPreferencesProvider).getString('access_token');
+      } on Object {
+        return null;
+      }
+    },
+  );
+  final eventSub = service.events.listen((event) async {
+    try {
+      final repo = await ref.read(chatRepositoryProvider.future);
+      switch (event['type']) {
+        case 'message.new':
+          await repo.ingestHubMessage(event);
+          await repo.flushOutgoing(force: true);
+        case 'message.status':
+          await repo.applyServerStatus(event);
+      }
+    } on Object catch (_) {
+      // Delta poll / inbox sync reconciles anything missed.
+    }
+  });
+  final authSub = ref.listen<AuthState>(authNotifierProvider, (_, next) {
+    if (next.isAuthenticated) {
+      unawaited(service.ensureConnected());
+    }
+  });
+  final observer = _ResumeObserver(service);
+  WidgetsBinding.instance.addObserver(observer);
+  ref.onDispose(() async {
+    WidgetsBinding.instance.removeObserver(observer);
+    authSub.close();
+    await eventSub.cancel();
+    await service.dispose();
+  });
+  if (ref.read(authNotifierProvider).isAuthenticated) {
+    unawaited(service.ensureConnected());
+  }
+  return service;
+});
+
+class _ResumeObserver with WidgetsBindingObserver {
+  _ResumeObserver(this._service);
+  final RealtimeSocketService _service;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_service.reconnectNow());
+    }
+  }
+}
+
+/// Foreground/background push orchestration (FCM + local notifications +
+/// CallKit). Binds the shared DioClient for token sync and initializes on
+/// sign-in; safe no-op when Firebase is unconfigured.
+final pushNotificationServiceProvider = Provider<PushNotificationService>((ref) {
+  final service = PushNotificationService();
+  service.bindClient(ref.watch(dioClientProvider));
+  final authSub = ref.listen<AuthState>(authNotifierProvider, (_, next) {
+    if (next.isAuthenticated) {
+      unawaited(service.initialize());
+    }
+  });
+  ref.onDispose(() async {
+    authSub.close();
+    await service.dispose();
+  });
+  if (ref.read(authNotifierProvider).isAuthenticated) {
+    unawaited(service.initialize());
+  }
+  return service;
+});
+
+/// Latest presence map (`login.lowercase -> PeerPresence`) for headers,
+/// avatars, and the Messages list.
+final presenceProvider = StreamProvider<Map<String, PeerPresence>>((ref) async* {
+  final service = ref.watch(realtimeSocketProvider);
+  yield service.presenceMap;
+  yield* service.presenceStream;
 });
 
 final conversationMessagesProvider =

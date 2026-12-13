@@ -199,6 +199,7 @@ final routerProvider = Provider<GoRouter>((ref) {
           video: state.uri.queryParameters['mode'] == 'video' ||
               state.uri.queryParameters['video'] == 'true',
           jwtToken: 'dummy-jwt-token',
+          incoming: state.uri.queryParameters['incoming'] == 'true',
           avatarUrl: ref.read(authNotifierProvider).user?.avatarUrl ?? '',
           peerAvatarUrl: state.uri.queryParameters['avatar'] ?? '',
         ),

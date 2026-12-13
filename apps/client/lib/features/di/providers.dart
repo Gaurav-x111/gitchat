@@ -10,6 +10,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/api/dio_client.dart';
 import '../../core/config/app_config.dart';
+import '../../core/constants.dart';
+import '../../core/network/network_diagnostics.dart';
+import '../../core/notifications/push_notification_service.dart'
+    show kFcmTokenPrefsKey;
+import 'message_providers.dart' show chatRepositoryProvider;
 import '../../core/utils/github_avatar_url.dart';
 import '../auth/auth_service.dart';
 import '../auth/models/user.dart';
@@ -44,7 +49,11 @@ final dioClientProvider = Provider<DioClient>((ref) {
   }
 
   return DioClient(
-    baseUrl: AppConfig.apiBaseUrl,
+    // Tester-entered Server URL override wins over the built-in default.
+    baseUrl: normalizeServerUrl(
+          persisted(AppConstants.serverUrlOverrideKey) ?? '',
+        ) ??
+        AppConfig.apiBaseUrl,
     tokenResolver: () => persisted('access_token'),
     usernameResolver: () => persisted('username'),
   );
@@ -305,6 +314,48 @@ class AuthNotifier extends StateNotifier<AuthState> {
     }
   }
 
+  /// Currently effective server base URL (override or built-in default).
+  String get effectiveServerUrl => _client.baseUrl;
+
+  /// Persist (or clear, when [url] is null/empty) the login-screen Server
+  /// URL override and repoint the shared [DioClient] at it immediately.
+  Future<void> setServerUrlOverride(String? url) async {
+    final normalized = url == null ? null : normalizeServerUrl(url);
+    if (url != null && url.trim().isNotEmpty && normalized == null) {
+      throw const FormatException('Enter a valid server URL, e.g. https://example.com');
+    }
+    if (normalized == null) {
+      await _prefs.remove(AppConstants.serverUrlOverrideKey);
+      _client.setBaseUrl(AppConfig.apiBaseUrl);
+    } else {
+      await _prefs.setString(AppConstants.serverUrlOverrideKey, normalized);
+      _client.setBaseUrl(normalized);
+    }
+    if (state.error != null) state = state.copyWith(clearError: true);
+  }
+
+  /// Probe `<url>/health` with a throwaway client (DoH fallback included)
+  /// so testers can verify a candidate Server URL before saving it.
+  /// Returns a short human-readable result; throws with the formatted
+  /// login-style hint on failure.
+  Future<String> testServerUrl(String url) async {
+    final normalized = normalizeServerUrl(url);
+    if (normalized == null) {
+      throw const FormatException('Enter a valid server URL, e.g. https://example.com');
+    }
+    final probe = DioClient(baseUrl: normalized);
+    try {
+      final response = await probe.get<dynamic>('/health');
+      return '/health OK (${response.statusCode ?? 200}) from $normalized';
+    } on Object catch (e) {
+      throw FormatException(
+        e is DioException ? formatLoginError(e) : 'Could not reach $normalized: $e',
+      );
+    } finally {
+      probe.dispose();
+    }
+  }
+
   Future<void> signInAsDev(String username) async {
     if (!kDebugMode && !AppConfig.enableDevAccounts) {
       throw StateError('Dev accounts are disabled in this build');
@@ -333,6 +384,20 @@ class AuthNotifier extends StateNotifier<AuthState> {
   }
 
   Future<void> signOut() async {
+    // Deregister the FCM token before credentials are cleared so the
+    // next user on this device does not inherit our pushes.
+    try {
+      final fcmToken = _prefs.getString(kFcmTokenPrefsKey);
+      if (fcmToken != null && fcmToken.isNotEmpty) {
+        await _client.delete<dynamic>(
+          '/devices/token',
+          data: {'token': fcmToken},
+        );
+      }
+      await _prefs.remove(kFcmTokenPrefsKey);
+    } catch (_) {
+      // Best-effort: sign-out must never fail on push cleanup.
+    }
     for (final key in <String>[
       _tokenKey,
       _usernameKey,
@@ -1152,6 +1217,10 @@ class ConversationSummary {
     this.lastMessage = '',
     this.unreadCount = 0,
     this.updatedAt,
+    this.previewLines = const <String>[],
+    this.lastMessageAtMicros = 0,
+    this.online = false,
+    this.lastSeen,
   });
 
   final String username;
@@ -1159,17 +1228,57 @@ class ConversationSummary {
   final int unreadCount;
   final String? updatedAt;
 
+  /// Up to 3 most recent messages, oldest-to-newest, for the stacked
+  /// line-by-line tile preview.
+  final List<String> previewLines;
+
+  /// Epoch microseconds of the latest activity (recency ordering).
+  final int lastMessageAtMicros;
+  final bool online;
+  final int? lastSeen;
+
   factory ConversationSummary.fromJson(Map<String, dynamic> json) =>
       ConversationSummary(
         username: _asString(json['username'] ??
             json['peer_username'] ??
             json['peerUsername'] ??
+            json['login'] ??
             json['other_username']),
         lastMessage: _asString(
             json['last_message'] ?? json['lastMessage'] ?? json['preview']),
         unreadCount: _asInt(json['unread_count'] ?? json['unreadCount']),
         updatedAt: json['updated_at']?.toString(),
+        previewLines: _previewLinesFromJson(json),
+        lastMessageAtMicros: _lastMessageAtFromJson(json),
+        online: json['online'] == true,
+        lastSeen: (json['last_seen'] as num?)?.toInt(),
       );
+}
+
+List<String> _previewLinesFromJson(Map<String, dynamic> json) {
+  final recent = json['recent_messages'] ?? json['preview_lines'];
+  if (recent is List) {
+    final lines = recent
+        .map((e) => e is Map ? _asString(e['ciphertext'] ?? e['text'] ?? e['body']) : _asString(e))
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (lines.isNotEmpty) return lines.length <= 3 ? lines : lines.sublist(lines.length - 3);
+  }
+  final last = _asString(json['last_message'] ?? json['lastMessage']);
+  return last.isEmpty ? const <String>[] : <String>[last];
+}
+
+int _lastMessageAtFromJson(Map<String, dynamic> json) {
+  final raw = json['last_message_at'] ?? json['updated_at'];
+  if (raw is num) {
+    // Server epoch values are milliseconds; local values are microseconds.
+    return raw > 100000000000000 ? raw.toInt() : (raw.toInt() * 1000);
+  }
+  if (raw is String) {
+    final parsed = DateTime.tryParse(raw);
+    if (parsed != null) return parsed.microsecondsSinceEpoch;
+  }
+  return 0;
 }
 
 class GroupSummary {
@@ -1374,21 +1483,35 @@ Future<List<Map<String, dynamic>>> _publicGithubList(
   return _asMapList(data, key: key);
 }
 
+/// Direct conversations from the local Drift store, recency-ordered
+/// (`last_message_at DESC`) with plaintext line-by-line previews (the
+/// server only ever sees ciphertext, so it cannot build previews).
+/// Any sent/received DM immediately re-sorts this list.
 final conversationsProvider =
-    FutureProvider<List<ConversationSummary>>((ref) async {
-  final client = ref.watch(dioClientProvider);
-  final username = ref.read(authNotifierProvider).user?.username ?? '';
-  final raw = await _safeApiList(() async {
-    final response = await client.get<dynamic>(
-      '/conversations',
-      queryParameters: {'username': username},
-    );
-    return _asMapList(response.data, key: 'conversations');
-  });
-  return raw
-      .map(ConversationSummary.fromJson)
-      .where((item) => item.username.isNotEmpty)
-      .toList();
+    StreamProvider<List<ConversationSummary>>((ref) async* {
+  final auth = ref.watch(authNotifierProvider);
+  if (!auth.isAuthenticated) {
+    yield const <ConversationSummary>[];
+    return;
+  }
+  final repository = await ref.watch(chatRepositoryProvider.future);
+  yield* repository.watchConversations().map(
+        (locals) => locals
+            .map(
+              (c) => ConversationSummary(
+                username: c.peerUsername,
+                lastMessage: c.lastMessage,
+                unreadCount: c.unreadCount,
+                updatedAt:
+                    DateTime.fromMicrosecondsSinceEpoch(c.lastMessageAtMicros)
+                        .toIso8601String(),
+                previewLines: c.previewLines,
+                lastMessageAtMicros: c.lastMessageAtMicros,
+              ),
+            )
+            .where((item) => item.username.isNotEmpty)
+            .toList(),
+      );
 });
 
 final groupsProvider = FutureProvider<List<GroupSummary>>((ref) async {
