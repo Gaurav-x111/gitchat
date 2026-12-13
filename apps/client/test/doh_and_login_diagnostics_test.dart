@@ -1,5 +1,5 @@
 // Unit tests: DoH JSON IP extraction, login error formatting/classification,
-// DioClient timeouts + single retry, and the Server URL override.
+// DioClient timeouts + single retry, and stale URL overrides being ignored.
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
@@ -10,7 +10,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:gitchat/core/api/dio_client.dart';
 import 'package:gitchat/core/config/app_config.dart';
-import 'package:gitchat/core/constants.dart';
 import 'package:gitchat/core/network/doh_resolver.dart';
 import 'package:gitchat/core/network/network_diagnostics.dart';
 import 'package:gitchat/features/auth/auth_service.dart';
@@ -194,31 +193,12 @@ void main() {
     });
   });
 
-  group('normalizeServerUrl', () {
-    test('adds https, trims slash/space, rejects junk', () {
-      expect(normalizeServerUrl(' example.com/ '), 'https://example.com');
-      expect(normalizeServerUrl('https://example.com/'), 'https://example.com');
-      expect(normalizeServerUrl('http://localhost:8080'),
-          'http://localhost:8080');
-      expect(normalizeServerUrl(''), isNull);
-      expect(normalizeServerUrl('ftp://example.com'), isNull);
-    });
-  });
-
   group('DioClient timeouts, base URL, retry', () {
     test('connectTimeout is 25s and receiveTimeout 30s', () {
       final client = DioClient(baseUrl: _base);
       addTearDown(client.dispose);
       expect(client.raw.options.connectTimeout, const Duration(seconds: 25));
       expect(client.raw.options.receiveTimeout, const Duration(seconds: 30));
-    });
-
-    test('setBaseUrl repoints in place', () {
-      final client = DioClient(baseUrl: _base);
-      addTearDown(client.dispose);
-      client.setBaseUrl('https://example.com');
-      expect(client.baseUrl, 'https://example.com');
-      expect(client.raw.options.baseUrl, 'https://example.com');
     });
 
     test('retry eligibility: GET and /auth/* only, once', () {
@@ -299,7 +279,7 @@ void main() {
   });
 
   group('login screen widgets', () {
-    testWidgets('error banner shows hint, Retry fires, Server URL dialog saves',
+    testWidgets('error banner shows hint + Retry; no Server URL override UI',
         (tester) async {
       SharedPreferences.setMockInitialValues({});
       final prefs = await SharedPreferences.getInstance();
@@ -324,56 +304,45 @@ void main() {
 
       expect(find.textContaining('one.one.one.one'), findsOneWidget);
       expect(find.text('Retry'), findsOneWidget);
-      expect(find.text('Server URL'), findsWidgets);
+
+      // No Server URL override anywhere: no gear, no banner button, and
+      // long-pressing the title opens nothing.
+      expect(find.text('Server URL'), findsNothing);
+      expect(find.byTooltip('Server URL'), findsNothing);
+      expect(find.byIcon(Icons.settings), findsNothing);
+      await tester.longPress(find.text('Welcome to GitChat'));
+      await tester.pumpAndSettle();
+      expect(find.text('Test connection'), findsNothing);
+      expect(find.text('Reset to default'), findsNothing);
 
       await tester.tap(find.text('Retry'));
       await tester.pump();
       expect(notifier.retryTaps, 1);
-
-      // Gear opens the Server URL dialog; saving a new URL applies it.
-      await tester.tap(find.byTooltip('Server URL'));
-      await tester.pumpAndSettle();
-      expect(find.text('Test connection'), findsOneWidget);
-      final field = find.widgetWithText(TextField, 'Server URL');
-      expect(field, findsOneWidget);
-      await tester.enterText(field, 'https://example.com');
-      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
-      await tester.pumpAndSettle();
-      expect(client.baseUrl, 'https://example.com');
-      expect(prefs.getString(AppConstants.serverUrlOverrideKey),
-          'https://example.com');
     });
   });
 
-  group('Server URL override (AuthNotifier)', () {
-    test('persists, applies, validates, and resets to default', () async {
-      SharedPreferences.setMockInitialValues({});
+  group('stale Server URL override is ignored', () {
+    test('dioClientProvider always uses the production default and clears the stale key', () async {
+      SharedPreferences.setMockInitialValues({
+        'server_url_override': 'https://example.com',
+      });
       final prefs = await SharedPreferences.getInstance();
-      final client = DioClient(baseUrl: AppConfig.apiBaseUrl);
+      final container = ProviderContainer(overrides: [
+        sharedPreferencesProvider.overrideWithValue(prefs),
+      ]);
+      addTearDown(container.dispose);
+
+      final client = container.read(dioClientProvider);
       addTearDown(client.dispose);
-      final notifier = AuthNotifier(
-        AuthService(client, AppConfig.instance),
-        prefs,
-        client,
-      );
-
-      await notifier.setServerUrlOverride('example.com/');
-      expect(client.baseUrl, 'https://example.com');
-      expect(prefs.getString(AppConstants.serverUrlOverrideKey),
-          'https://example.com');
-      expect(notifier.effectiveServerUrl, 'https://example.com');
-
-      await expectLater(
-        notifier.setServerUrlOverride('ftp://example.com'),
-        throwsA(isA<FormatException>()),
-      );
-      expect(client.baseUrl, 'https://example.com'); // unchanged
-
-      await notifier.setServerUrlOverride(null);
-      expect(prefs.getString(AppConstants.serverUrlOverrideKey), isNull);
       expect(client.baseUrl, AppConfig.apiBaseUrl);
+      expect(client.raw.options.baseUrl, AppConfig.apiBaseUrl);
+
+      // The stale key is removed asynchronously at provider creation.
+      await Future<void>.delayed(Duration.zero);
+      expect(prefs.getString('server_url_override'), isNull);
     });
   });
+
 }
 
 /// AuthNotifier pre-seeded with the DNS-block banner from a failed login;

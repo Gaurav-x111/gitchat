@@ -10,8 +10,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/api/dio_client.dart';
 import '../../core/config/app_config.dart';
-import '../../core/constants.dart';
-import '../../core/network/network_diagnostics.dart';
 import '../../core/notifications/push_notification_service.dart'
     show kFcmTokenPrefsKey;
 import 'message_providers.dart' show chatRepositoryProvider;
@@ -31,6 +29,9 @@ final sharedPreferencesProvider = Provider<SharedPreferences>((ref) {
 
 // ── HTTP client ────────────────────────────────────────────────────────
 
+/// Legacy login-screen override key, cleared on startup (see below).
+const String _staleServerUrlOverrideKey = 'server_url_override';
+
 final dioClientProvider = Provider<DioClient>((ref) {
   // Persisted-session fallbacks, consulted per request when AuthNotifier
   // has not (yet) pushed in-memory credentials into the client. This is
@@ -48,12 +49,20 @@ final dioClientProvider = Provider<DioClient>((ref) {
     }
   }
 
+  // The production base URL is fixed. Clear any stale custom-URL
+  // override persisted by older tester builds so installs can never be
+  // wedged on a bad URL; the silent DoH fallback handles ISP blocks.
+  try {
+    final prefs = ref.read(sharedPreferencesProvider);
+    if (prefs.containsKey(_staleServerUrlOverrideKey)) {
+      unawaited(prefs.remove(_staleServerUrlOverrideKey));
+    }
+  } on Object catch (_) {
+    // SharedPreferences not ready (tests): default URL still applies.
+  }
+
   return DioClient(
-    // Tester-entered Server URL override wins over the built-in default.
-    baseUrl: normalizeServerUrl(
-          persisted(AppConstants.serverUrlOverrideKey) ?? '',
-        ) ??
-        AppConfig.apiBaseUrl,
+    baseUrl: AppConfig.apiBaseUrl,
     tokenResolver: () => persisted('access_token'),
     usernameResolver: () => persisted('username'),
   );
@@ -311,48 +320,6 @@ class AuthNotifier extends StateNotifier<AuthState> {
         clearUser: true,
         error: e.toString().replaceFirst('Exception: ', ''),
       );
-    }
-  }
-
-  /// Currently effective server base URL (override or built-in default).
-  String get effectiveServerUrl => _client.baseUrl;
-
-  /// Persist (or clear, when [url] is null/empty) the login-screen Server
-  /// URL override and repoint the shared [DioClient] at it immediately.
-  Future<void> setServerUrlOverride(String? url) async {
-    final normalized = url == null ? null : normalizeServerUrl(url);
-    if (url != null && url.trim().isNotEmpty && normalized == null) {
-      throw const FormatException('Enter a valid server URL, e.g. https://example.com');
-    }
-    if (normalized == null) {
-      await _prefs.remove(AppConstants.serverUrlOverrideKey);
-      _client.setBaseUrl(AppConfig.apiBaseUrl);
-    } else {
-      await _prefs.setString(AppConstants.serverUrlOverrideKey, normalized);
-      _client.setBaseUrl(normalized);
-    }
-    if (state.error != null) state = state.copyWith(clearError: true);
-  }
-
-  /// Probe `<url>/health` with a throwaway client (DoH fallback included)
-  /// so testers can verify a candidate Server URL before saving it.
-  /// Returns a short human-readable result; throws with the formatted
-  /// login-style hint on failure.
-  Future<String> testServerUrl(String url) async {
-    final normalized = normalizeServerUrl(url);
-    if (normalized == null) {
-      throw const FormatException('Enter a valid server URL, e.g. https://example.com');
-    }
-    final probe = DioClient(baseUrl: normalized);
-    try {
-      final response = await probe.get<dynamic>('/health');
-      return '/health OK (${response.statusCode ?? 200}) from $normalized';
-    } on Object catch (e) {
-      throw FormatException(
-        e is DioException ? formatLoginError(e) : 'Could not reach $normalized: $e',
-      );
-    } finally {
-      probe.dispose();
     }
   }
 

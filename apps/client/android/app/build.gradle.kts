@@ -12,7 +12,10 @@ if (file("google-services.json").exists()) {
 
 android {
     namespace = "com.example.gitchat"
-    compileSdk = flutter.compileSdkVersion
+    // Firebase BOM 35.2.0 pulls androidx.core:core-ktx 1.19.0, which
+    // requires compileSdk >= 37 (Flutter's default is 36). compileSdk is
+    // independent of targetSdk, which stays on Flutter's default.
+    compileSdk = 37
     ndkVersion = "29.0.14206865"
 
     compileOptions {

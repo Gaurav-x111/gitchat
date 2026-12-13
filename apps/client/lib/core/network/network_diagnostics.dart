@@ -49,22 +49,6 @@ class NetworkFailure {
 const String privateDnsHint =
     'Check your internet connection or enable Private DNS (one.one.one.one)';
 
-/// Normalize a user-entered server URL: trim, default to https, drop a
-/// trailing slash. Returns null when it cannot be a usable URL.
-String? normalizeServerUrl(String raw) {
-  var value = raw.trim();
-  if (value.isEmpty) return null;
-  if (!value.contains('://')) value = 'https://$value';
-  final uri = Uri.tryParse(value);
-  if (uri == null || uri.host.isEmpty) return null;
-  if (uri.scheme != 'http' && uri.scheme != 'https') return null;
-  var normalized = uri.toString();
-  while (normalized.endsWith('/')) {
-    normalized = normalized.substring(0, normalized.length - 1);
-  }
-  return normalized.isEmpty ? null : normalized;
-}
-
 String _hostOf(DioException error) {
   final uriHost = error.requestOptions.uri.host;
   if (uriHost.isNotEmpty) return uriHost;

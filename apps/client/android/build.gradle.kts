@@ -6,9 +6,10 @@ allprojects {
 }
 
 // Several transitive Flutter plugins still declare compileSdk 34 while newer
-// dependencies (flutter_plugin_android_lifecycle, iroh_flutter) require 36.
+// dependencies (flutter_plugin_android_lifecycle, iroh_flutter) require 36,
+// and Firebase BOM 35.2.0's androidx.core 1.19.0 requires 37.
 // Align every Android library module with the app's compileSdk.
-val gitchatCompileSdk = 36
+val gitchatCompileSdk = 37
 subprojects {
     afterEvaluate {
         extensions.findByType(com.android.build.gradle.LibraryExtension::class.java)

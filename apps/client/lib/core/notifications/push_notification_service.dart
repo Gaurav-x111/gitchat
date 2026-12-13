@@ -206,10 +206,9 @@ Future<bool> postBackgroundQuickReply({
     final token = prefs.getString('access_token')?.trim();
     final username = prefs.getString('username')?.trim() ?? '';
     if (token == null || token.isEmpty || senderLogin.isEmpty) return false;
-    final baseUrl =
-        prefs.getString('server_url_override')?.trim().isNotEmpty == true
-            ? prefs.getString('server_url_override')!.trim()
-            : AppConfig.apiBaseUrl;
+    // Fixed production base URL (legacy overrides are ignored/cleared
+    // by dioClientProvider at startup).
+    const baseUrl = AppConfig.apiBaseUrl;
     final client = DioClient(baseUrl: baseUrl, token: token, username: username);
     try {
       await client.post<dynamic>('/messages', data: {

@@ -105,7 +105,7 @@ class DioClient {
   /// Wired by AuthNotifier to expire the local session.
   void Function()? onUnauthorized;
 
-  String baseUrl;
+  final String baseUrl;
   final Dio _dio;
   String? _token;
   String? _username;
@@ -149,13 +149,6 @@ class DioClient {
   }
 
   bool isRetryable(DioException error) => isRetryableRequest(error);
-
-  /// Repoint this client at [url] in place (login-screen Server URL
-  /// override). Existing interceptors/credentials are kept.
-  void setBaseUrl(String url) {
-    baseUrl = url;
-    _dio.options.baseUrl = url;
-  }
 
   /// Last-resort session lookup (persisted JWT), consulted on every
   /// request when no in-memory token is set.
