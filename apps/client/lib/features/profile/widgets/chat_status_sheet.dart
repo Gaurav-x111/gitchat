@@ -254,15 +254,23 @@ class _ChatStatusSheetState extends ConsumerState<ChatStatusSheet> {
 
   @override
   Widget build(BuildContext context) {
+    // isScrollControlled (set by showChatStatusSheet) + viewInsets
+    // padding + SingleChildScrollView: with the soft keyboard open the
+    // content scrolls instead of overflowing (the old fixed Column threw
+    // a RenderFlex overflow by a few px).
     return SafeArea(
       child: Padding(
-        padding: EdgeInsets.fromLTRB(
-          AppSpacing.lg,
-          AppSpacing.sm,
-          AppSpacing.lg,
-          AppSpacing.lg + MediaQuery.viewInsetsOf(context).bottom,
+        padding: EdgeInsets.only(
+          bottom: MediaQuery.viewInsetsOf(context).bottom,
         ),
-        child: Column(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(
+            AppSpacing.lg,
+            AppSpacing.sm,
+            AppSpacing.lg,
+            AppSpacing.lg,
+          ),
+          child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -335,7 +343,8 @@ class _ChatStatusSheetState extends ConsumerState<ChatStatusSheet> {
                 FilledButton(onPressed: _save, child: const Text('Save')),
               ],
             ),
-          ],
+            ],
+          ),
         ),
       ),
     );

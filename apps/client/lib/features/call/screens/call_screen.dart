@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
+import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:material_ui/material_ui.dart';
@@ -147,6 +148,76 @@ class IceCandidateBuffer<T> {
   }
 }
 
+/// Tear down a call's media in the exact order Android needs to drop
+/// the microphone privacy indicator immediately:
+///   1. local tracks stopped (disabled first), stream disposed;
+///   2. remote tracks stopped, stream disposed;
+///   3. renderer `srcObject`s nulled BEFORE renderer disposal;
+///   4. peer connection closed, then disposed;
+///   5. audio routing reset + CallKit session dismissed.
+/// Every step is best-effort isolated: one failing platform call never
+/// skips the rest. Idempotency is the caller's guard (see
+/// `_CallScreenState._cleanupMedia`).
+Future<void> cleanupCallMedia({
+  MediaStream? localStream,
+  MediaStream? remoteStream,
+  RTCVideoRenderer? localRenderer,
+  RTCVideoRenderer? remoteRenderer,
+  RTCPeerConnection? peerConnection,
+  Future<void> Function(bool)? setSpeakerphoneOn,
+  Future<void> Function()? endAllCalls,
+}) async {
+  // 1. Local tracks first — this is what releases the hardware mic.
+  try {
+    for (final track in localStream?.getTracks() ??
+        const <MediaStreamTrack>[]) {
+      track.enabled = false;
+      await track.stop();
+    }
+  } catch (_) {}
+  try {
+    await localStream?.dispose();
+  } catch (_) {}
+  // 2. Remote tracks/streams.
+  try {
+    for (final track in remoteStream?.getTracks() ??
+        const <MediaStreamTrack>[]) {
+      track.enabled = false;
+      await track.stop();
+    }
+  } catch (_) {}
+  try {
+    await remoteStream?.dispose();
+  } catch (_) {}
+  // 3. Detach renderers before disposing them.
+  try {
+    localRenderer?.srcObject = null;
+  } catch (_) {}
+  try {
+    remoteRenderer?.srcObject = null;
+  } catch (_) {}
+  try {
+    await localRenderer?.dispose();
+  } catch (_) {}
+  try {
+    await remoteRenderer?.dispose();
+  } catch (_) {}
+  // 4. Peer connection: close, then dispose.
+  try {
+    await peerConnection?.close();
+  } catch (_) {}
+  try {
+    await peerConnection?.dispose();
+  } catch (_) {}
+  // 5. Audio routing reset + dismiss any CallKit session.
+  try {
+    await (setSpeakerphoneOn ?? Helper.setSpeakerphoneOn)(false);
+  } catch (_) {}
+  try {
+    await (endAllCalls ?? FlutterCallkitIncoming.endAllCalls)();
+  } catch (_) {}
+}
+
 /// Rear cameras report a landscape sensor; in portrait the preview needs
 /// a 90° correction. [manualQuarterTurns] is the user's failsafe offset.
 int rearCameraQuarterTurns({
@@ -209,7 +280,6 @@ class _CallScreenState extends ConsumerState<CallScreen> {
   late bool _cameraOff;
   bool _ended = false;
   bool _mediaReady = false;
-  bool _mediaDisposed = false;
   bool _rendererInitialized = false;
   String? _mediaError;
   final List<String> _extraPeers = <String>[];
@@ -217,7 +287,9 @@ class _CallScreenState extends ConsumerState<CallScreen> {
   final RTCVideoRenderer _remoteRenderer = RTCVideoRenderer();
   final AudioPlayer _ringtonePlayer = AudioPlayer();
   MediaStream? _localStream;
+  MediaStream? _remoteStream;
   RTCPeerConnection? _peerConnection;
+  bool _cleanupDone = false;
   String _facingMode = 'user';
   bool _isFrontCamera = true;
   int _manualQuarterTurns = 0;
@@ -250,7 +322,7 @@ class _CallScreenState extends ConsumerState<CallScreen> {
   void dispose() {
     _durationTimer?.cancel();
     _eventSub?.cancel();
-    unawaited(_disposeMedia());
+    unawaited(_cleanupMedia());
     super.dispose();
   }
 
@@ -401,8 +473,11 @@ class _CallScreenState extends ConsumerState<CallScreen> {
       }));
     };
     pc.onTrack = (event) {
-      if (event.streams.isNotEmpty && _rendererInitialized) {
-        _remoteRenderer.srcObject = event.streams.first;
+      if (event.streams.isNotEmpty) {
+        _remoteStream = event.streams.first;
+        if (_rendererInitialized) {
+          _remoteRenderer.srcObject = event.streams.first;
+        }
         if (mounted) setState(() => _remoteVideoReady = true);
       }
     };
@@ -539,6 +614,7 @@ class _CallScreenState extends ConsumerState<CallScreen> {
         if (mounted) setState(() => _phase = CallPhase.connecting);
       case 'call.reject':
       case 'call.hangup':
+      case 'call.ended':
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
@@ -583,37 +659,31 @@ class _CallScreenState extends ConsumerState<CallScreen> {
     await stream.dispose();
   }
 
-  Future<void> _disposeMedia() async {
-    if (_mediaDisposed) return;
-    _mediaDisposed = true;
+  /// Idempotent full media teardown: safe to call from End Call, remote
+  /// hangup/reject/ended, and [dispose] — only the first call runs, in
+  /// [cleanupCallMedia]'s exact order (mic tracks first).
+  Future<void> _cleanupMedia() async {
+    if (_cleanupDone) return;
+    _cleanupDone = true;
     _durationTimer?.cancel();
     await _eventSub?.cancel();
     _eventSub = null;
     try {
       await _ringtonePlayer.stop();
     } on Object catch (_) {}
-    final pc = _peerConnection;
-    _peerConnection = null;
-    if (pc != null) {
-      try {
-        await pc.close();
-      } on Object catch (_) {}
-    }
-    final stream = _localStream;
+    final localStream = _localStream;
     _localStream = null;
-    if (stream != null) {
-      try {
-        await _stopStream(stream);
-      } on Object catch (_) {}
-    }
-    if (_rendererInitialized) {
-      try {
-        await _localRenderer.dispose();
-      } on Object catch (_) {}
-      try {
-        await _remoteRenderer.dispose();
-      } on Object catch (_) {}
-    }
+    final remoteStream = _remoteStream;
+    _remoteStream = null;
+    final peerConnection = _peerConnection;
+    _peerConnection = null;
+    await cleanupCallMedia(
+      localStream: localStream,
+      remoteStream: remoteStream,
+      localRenderer: _rendererInitialized ? _localRenderer : null,
+      remoteRenderer: _rendererInitialized ? _remoteRenderer : null,
+      peerConnection: peerConnection,
+    );
     try {
       await _ringtonePlayer.dispose();
     } on Object catch (_) {}
@@ -737,7 +807,7 @@ class _CallScreenState extends ConsumerState<CallScreen> {
 
   Future<void> _cleanupAfterEnd() async {
     try {
-      await _disposeMedia().timeout(const Duration(seconds: 3));
+      await _cleanupMedia().timeout(const Duration(seconds: 3));
     } on Object catch (_) {
       // Best-effort teardown after the route has already popped.
     }
