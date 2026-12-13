@@ -63,7 +63,8 @@ final realtimeSocketProvider = Provider<RealtimeSocketService>((ref) {
       final token = ref.read(authNotifierProvider).accessToken?.trim();
       if (token != null && token.isNotEmpty) return token;
       try {
-        return ref.read(sharedPreferencesProvider).getString('access_token');
+        return ref.read(secureSessionStoreProvider).cached('access_token') ??
+            ref.read(sharedPreferencesProvider).getString('access_token');
       } on Object {
         return null;
       }

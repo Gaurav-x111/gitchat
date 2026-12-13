@@ -10,8 +10,12 @@ import '../network/network_diagnostics.dart';
 export '../network/network_diagnostics.dart'
     show formatLoginError, classifyNetworkFailure, NetworkFailureKind;
 
+DohResolver? _sharedDohResolver;
+
+/// Process-wide singleton DoH resolver: one cache (10-minute TTL) shared
+/// by every DioClient, so repeated client construction never re-pays DNS.
 DohResolver createDefaultDohResolver() =>
-    DohResolver(fetcher: defaultDohJsonFetcher());
+    _sharedDohResolver ??= DohResolver(fetcher: defaultDohJsonFetcher());
 
 /// Thin, testable wrapper around Dio.
 ///

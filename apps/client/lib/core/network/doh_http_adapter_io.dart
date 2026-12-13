@@ -75,7 +75,10 @@ HttpClientAdapter? createDohAwareAdapter(
   return IOHttpClientAdapter(
     createHttpClient: () {
       final client = HttpClient();
-      client.idleTimeout = const Duration(seconds: 3);
+      // Connection pooling: keep idle sockets reusable across requests
+      // instead of paying a fresh TCP+TLS handshake per API call.
+      client.idleTimeout = const Duration(seconds: 15);
+      client.maxConnectionsPerHost = 6;
       client.connectionFactory = (url, proxyHost, proxyPort) =>
           _connectionFactory(url, proxyHost, proxyPort, resolver, systemTimeout);
       return client;

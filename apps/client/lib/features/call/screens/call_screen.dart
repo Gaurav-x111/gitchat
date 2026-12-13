@@ -1,7 +1,8 @@
 import 'dart:async';
 
 import 'package:audioplayers/audioplayers.dart';
-import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, kIsWeb;
 import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -13,6 +14,7 @@ import '../../di/providers.dart';
 import '../../di/message_providers.dart' show realtimeSocketProvider;
 
 import '../../../core/api/dio_client.dart';
+import '../../../core/security/app_logger.dart';
 import '../../../core/theme/app_spacing.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/github_avatar_url.dart';
@@ -34,6 +36,39 @@ bool isMobileCameraPlatform() =>
         defaultTargetPlatform == TargetPlatform.iOS);
 
 typedef CameraSwitcher = Future<bool> Function(MediaStreamTrack track);
+
+/// Ringback-tone seam. Production wraps `audioplayers`' [AudioPlayer];
+/// tests inject a player whose every call throws [PlatformException]
+/// (`AndroidAudioError / IllegalStateException` from
+/// `MediaPlayerWrapper.prepare` / `WrappedPlayer.stop`) to prove call
+/// setup continues without an error banner or stack trace on screen.
+abstract class RingtonePlayer {
+  Future<void> playLoop();
+  Future<void> stop();
+  Future<void> dispose();
+}
+
+/// Default [RingtonePlayer] over a real [AudioPlayer]. Callers must go
+/// through the serialized safe wrappers in [_CallScreenState] — never
+/// call this directly while a `prepareAsync` may be in flight.
+class AudioPlayersRingtonePlayer implements RingtonePlayer {
+  AudioPlayersRingtonePlayer([AudioPlayer? player])
+      : _player = player ?? AudioPlayer();
+
+  final AudioPlayer _player;
+
+  @override
+  Future<void> playLoop() async {
+    await _player.setReleaseMode(ReleaseMode.loop);
+    await _player.play(AssetSource('audio/call_ringtone.wav'));
+  }
+
+  @override
+  Future<void> stop() => _player.stop();
+
+  @override
+  Future<void> dispose() => _player.dispose();
+}
 
 /// Flip seam: production uses flutter_webrtc's [Helper.switchCamera]
 /// (required on Android to toggle the physical front/back lenses);
@@ -246,6 +281,7 @@ class CallScreen extends ConsumerStatefulWidget {
     this.signalSender,
     this.iceServersLoader,
     this.events,
+    this.ringtonePlayer,
   });
 
   final String username;
@@ -271,6 +307,9 @@ class CallScreen extends ConsumerStatefulWidget {
   /// Test seam: replace the realtime event stream.
   final Stream<Map<String, dynamic>>? events;
 
+  /// Test seam: replace the ringback-tone player (e.g. a throwing fake).
+  final RingtonePlayer? ringtonePlayer;
+
   @override
   ConsumerState<CallScreen> createState() => _CallScreenState();
 }
@@ -285,7 +324,40 @@ class _CallScreenState extends ConsumerState<CallScreen> {
   final List<String> _extraPeers = <String>[];
   final RTCVideoRenderer _localRenderer = RTCVideoRenderer();
   final RTCVideoRenderer _remoteRenderer = RTCVideoRenderer();
-  final AudioPlayer _ringtonePlayer = AudioPlayer();
+  late final RingtonePlayer _ringtonePlayer;
+  bool _ringtoneDisposed = false;
+
+  /// Serializes every ringtone op so `stop()` can never race an in-flight
+  /// `prepareAsync()` inside audioplayers (the IllegalStateException
+  /// crash). The chain itself never completes with an error.
+  Future<void> _ringtoneChain = Future<void>.value();
+
+  Future<void> _enqueueRingtone(Future<void> Function() op) {
+    final run = _ringtoneChain.then((_) async {
+      try {
+        await op();
+      } on Object catch (e) {
+        // Non-blocking by contract: log and swallow. A ringback failure
+        // must never set _mediaError, show a banner, or abort WebRTC.
+        AppLog.warn('ringtone op failed (ignored)', e);
+      }
+    });
+    _ringtoneChain = run;
+    return run;
+  }
+
+  /// Play the ringback loop, serialized and fully failure-swallowed.
+  Future<void> _safePlayRingtone() => _enqueueRingtone(_ringtonePlayer.playLoop);
+
+  /// Stop the ringback tone, serialized after any in-flight play and
+  /// fully failure-swallowed (never throws PlatformException upward).
+  Future<void> _safeStopRingtone() => _enqueueRingtone(_ringtonePlayer.stop);
+
+  Future<void> _safeDisposeRingtone() {
+    if (_ringtoneDisposed) return Future<void>.value();
+    _ringtoneDisposed = true;
+    return _enqueueRingtone(_ringtonePlayer.dispose);
+  }
   MediaStream? _localStream;
   MediaStream? _remoteStream;
   RTCPeerConnection? _peerConnection;
@@ -310,6 +382,7 @@ class _CallScreenState extends ConsumerState<CallScreen> {
   @override
   void initState() {
     super.initState();
+    _ringtonePlayer = widget.ringtonePlayer ?? AudioPlayersRingtonePlayer();
     _muted = false;
     _cameraOff = !widget.video;
     _effectiveVideo = widget.video;
@@ -327,7 +400,11 @@ class _CallScreenState extends ConsumerState<CallScreen> {
   }
 
   Future<void> _startCall() async {
-    // Renderers first: initializing after srcObject attach races the
+    // Ringback first (serialized + failure-swallowed): the callee hears
+    // ringing immediately, and a slow/failing renderer init or a throwing
+    // audioplayers prepare can never block or break call setup.
+    await _safePlayRingtone();
+    // Renderers next: initializing after srcObject attach races the
     // native surface (and remote video needs its renderer up front).
     try {
       await _localRenderer.initialize();
@@ -336,12 +413,11 @@ class _CallScreenState extends ConsumerState<CallScreen> {
     } on Object catch (_) {
       // No native WebRTC (tests/desktop stub): local UI still renders.
     }
-    await _playRingtone();
     if (!mounted) return;
     final micGranted = await _requestMicPermission();
     if (!mounted) return;
     if (!micGranted) {
-      await _ringtonePlayer.stop();
+      await _safeStopRingtone();
       if (mounted) {
         setState(() => _mediaError =
             'Microphone access is required to join a call.');
@@ -384,12 +460,12 @@ class _CallScreenState extends ConsumerState<CallScreen> {
         }
         _mediaReady = true;
       });
-      await _ringtonePlayer.stop();
+      await _safeStopRingtone();
       await _setupPeerConnection(stream, effectiveVideo);
     } on Object catch (error) {
-      await _ringtonePlayer.stop();
+      await _safeStopRingtone();
       if (mounted) {
-        setState(() => _mediaError = 'Could not start media: $error');
+        setState(() => _mediaError = 'Could not start media: ${userVisibleError(error)}');
       }
     }
   }
@@ -551,7 +627,7 @@ class _CallScreenState extends ConsumerState<CallScreen> {
         _callDuration = Duration.zero;
       });
     }
-    unawaited(_ringtonePlayer.stop().catchError((_) {}));
+    unawaited(_safeStopRingtone());
     _durationTimer?.cancel();
     _durationTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted || _connectedAt == null) return;
@@ -638,17 +714,6 @@ class _CallScreenState extends ConsumerState<CallScreen> {
     }
   }
 
-  Future<void> _playRingtone() async {
-    try {
-      await _ringtonePlayer.setReleaseMode(ReleaseMode.loop);
-      await _ringtonePlayer.play(AssetSource('audio/call_ringtone.wav'));
-    } on Object {
-      if (mounted) {
-        setState(() => _mediaError = 'Ringtone unavailable on this device.');
-      }
-    }
-  }
-
   Future<void> _stopStream(MediaStream stream) async {
     for (final track in [
       ...stream.getAudioTracks(),
@@ -668,9 +733,7 @@ class _CallScreenState extends ConsumerState<CallScreen> {
     _durationTimer?.cancel();
     await _eventSub?.cancel();
     _eventSub = null;
-    try {
-      await _ringtonePlayer.stop();
-    } on Object catch (_) {}
+    await _safeStopRingtone();
     final localStream = _localStream;
     _localStream = null;
     final remoteStream = _remoteStream;
@@ -684,9 +747,7 @@ class _CallScreenState extends ConsumerState<CallScreen> {
       remoteRenderer: _rendererInitialized ? _remoteRenderer : null,
       peerConnection: peerConnection,
     );
-    try {
-      await _ringtonePlayer.dispose();
-    } on Object catch (_) {}
+    await _safeDisposeRingtone();
   }
 
   void _toggleMic() {
@@ -1163,14 +1224,26 @@ class _Tile extends StatelessWidget {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    avatar,
-                    const SizedBox(height: AppSpacing.sm),
-                    Text(
-                      username,
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: colors.textPrimary,
-                        fontWeight: FontWeight.w600,
+                    // Flexible + scaleDown: on compact/short tiles the
+                    // avatar shrinks instead of overflowing the Column
+                    // ("BOTTOM OVERFLOWED BY 5.2 PIXELS").
+                    Flexible(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: avatar,
+                      ),
+                    ),
+                    const SizedBox(height: AppSpacing.xs),
+                    Flexible(
+                      child: Text(
+                        username,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: colors.textPrimary,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
                   ],
@@ -1186,12 +1259,17 @@ class _Tile extends StatelessWidget {
                   color: colors.bgCanvas.withValues(alpha: 0.72),
                   borderRadius: BorderRadius.circular(999),
                 ),
-                child: Text(
-                  username,
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: colors.textPrimary,
-                    fontWeight: FontWeight.w600,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 168),
+                  child: Text(
+                    username,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: colors.textPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ),
@@ -1297,7 +1375,7 @@ class _ControlBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Container(
-        padding: const EdgeInsets.all(AppSpacing.lg),
+        padding: const EdgeInsets.symmetric(horizontal: AppSpacing.sm, vertical: AppSpacing.md),
         decoration: BoxDecoration(
           color: colors.bgSurface,
           border: Border(top: BorderSide(color: colors.borderSubtle)),
@@ -1314,7 +1392,7 @@ class _ControlBar extends StatelessWidget {
               ),
             ),
             if (showCamera) ...[
-              const SizedBox(width: AppSpacing.sm),
+              const SizedBox(width: AppSpacing.xs),
               Expanded(
                 child: _ControlButton(
                   icon: cameraOff ? Icons.videocam_off : Icons.videocam,
@@ -1326,7 +1404,7 @@ class _ControlBar extends StatelessWidget {
               ),
             ],
             if (showFlip) ...[
-              const SizedBox(width: AppSpacing.sm),
+              const SizedBox(width: AppSpacing.xs),
               Expanded(
                 child: _ControlButton(
                   icon: Icons.cameraswitch_outlined,
@@ -1336,7 +1414,7 @@ class _ControlBar extends StatelessWidget {
                 ),
               ),
             ],
-            const SizedBox(width: AppSpacing.sm),
+            const SizedBox(width: AppSpacing.xs),
             Expanded(
               child: _ControlButton(
                 icon: speakerOn ? Icons.volume_up : Icons.volume_down,
@@ -1346,16 +1424,16 @@ class _ControlBar extends StatelessWidget {
                 onTap: onSpeaker,
               ),
             ),
-            const SizedBox(width: AppSpacing.sm),
+            const SizedBox(width: AppSpacing.xs),
             Expanded(
               child: _ControlButton(
                 icon: Icons.person_add,
-                label: 'Add person',
+                label: 'Invite',
                 colors: colors,
                 onTap: onAdd,
               ),
             ),
-            const SizedBox(width: AppSpacing.sm),
+            const SizedBox(width: AppSpacing.xs),
             Expanded(
               child: _ControlButton(
                 icon: Icons.call_end,
@@ -1397,7 +1475,7 @@ class _ControlButton extends StatelessWidget {
         child: Container(
           constraints: const BoxConstraints(minWidth: 48, minHeight: 56),
           padding: const EdgeInsets.symmetric(
-              horizontal: AppSpacing.sm, vertical: AppSpacing.md),
+              horizontal: AppSpacing.xs, vertical: AppSpacing.md),
           decoration: BoxDecoration(
             color: active ? colors.dangerRed : colors.bgElevated,
             borderRadius: BorderRadius.circular(AppSpacing.inputRadius),
@@ -1408,11 +1486,20 @@ class _ControlButton extends StatelessWidget {
             children: [
               Icon(icon, size: 20, color: fg),
               const SizedBox(height: AppSpacing.xs),
-              Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 11, color: fg),
+              // scaleDown (not ellipsis alone): every label — Mute,
+              // Camera, Flip, Speaker, Invite, End call — fits on one
+              // line at 360dp wide instead of truncating to 'Add pe...'.
+              Flexible(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.fade,
+                    softWrap: false,
+                    style: TextStyle(fontSize: 11, color: fg),
+                  ),
+                ),
               ),
             ],
           ),

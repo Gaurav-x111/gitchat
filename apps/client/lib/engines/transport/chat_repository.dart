@@ -42,8 +42,11 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
       _connectivityController.stream;
 
   Stream<List<DbMessage>> watchConversation(String peer) {
+    // Case-insensitive peer match: rows are stored under the server's
+    // canonical username casing, while routes may carry any case alias
+    // (e.g. 'andsnap' vs 'Andsnap') — an exact match hid received mail.
     final query = select(db.messages)
-      ..where((m) => m.peerUsername.equals(peer))
+      ..where((m) => m.peerUsername.lower().equals(peer.toLowerCase()))
       ..orderBy(<OrderingTerm Function(Messages)>[
         (m) => OrderingTerm.asc(m.createdAt),
       ]);
@@ -282,7 +285,7 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
       groupId: (item['group_id'] as String?)?.nullIfEmpty,
       encryptedPayload: '${item['ciphertext'] ?? item['text'] ?? ''}',
       nonce: '${item['nonce'] ?? ''}',
-      createdAt: (item['created_at'] as num?)?.toInt() ?? 0,
+      createdAt: parseServerCreatedAt(item['created_at']),
       clientMessageId: item['client_message_id'] as String?,
       status: item['status'] as String?,
     );
@@ -309,15 +312,29 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
     await query.write(MessagesCompanion(deliveryStatus: Value(status)));
   }
 
+  /// Server `created_at` may be epoch-ms (current) or an ISO-8601 /
+  /// `YYYY-MM-DD HH:MM:SS` string (legacy rows); normalize to epoch-ms.
+  static int parseServerCreatedAt(Object? raw) {
+    if (raw is num) return raw.toInt();
+    if (raw is String && raw.isNotEmpty) {
+      final asInt = int.tryParse(raw);
+      if (asInt != null) return asInt;
+      final parsed = DateTime.tryParse(raw.replaceFirst(' ', 'T'));
+      if (parsed != null) return parsed.toUtc().millisecondsSinceEpoch;
+    }
+    return 0;
+  }
+
   final Map<String, String> _deltaCursors = <String, String>{};
 
   /// Lightweight incremental delta for an open conversation (2.5s poll):
   /// only rows newer than the last server id seen, deduplicated by id.
   Future<int> pollConversationDelta(String peer) async {
-    var cursor = _deltaCursors[peer];
+    final cursorKey = peer.toLowerCase();
+    var cursor = _deltaCursors[cursorKey];
     if (cursor == null) {
       final latest = await (db.select(db.messages)
-            ..where((m) => m.peerUsername.equals(peer))
+            ..where((m) => m.peerUsername.lower().equals(peer.toLowerCase()))
             ..where((m) => m.serverMessageId.isNotNull())
             ..orderBy(<OrderingTerm Function(Messages)>[
               (m) => OrderingTerm.desc(m.createdAt),
@@ -332,7 +349,7 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
     );
     if (messages.isEmpty) return 0;
     final ingested = await _ingestAll(messages);
-    _deltaCursors[peer] = messages.last.id;
+    _deltaCursors[cursorKey] = messages.last.id;
     return ingested;
   }
 
@@ -515,7 +532,7 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
   /// older than [cutoffMicros] (microseconds since epoch).
   Future<void> expireMessages(String peer, int cutoffMicros) async {
     await (db.delete(db.messages)
-          ..where((m) => m.peerUsername.equals(peer))
+          ..where((m) => m.peerUsername.lower().equals(peer.toLowerCase()))
           ..where((m) => m.createdAt.isSmallerThanValue(cutoffMicros)))
         .go();
   }

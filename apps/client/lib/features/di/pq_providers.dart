@@ -13,6 +13,14 @@ final Map<String, User> _peerCache = <String, User>{};
 /// account A's cached peers or keys.
 void clearPeerCache() => _peerCache.clear();
 
+/// Drop any cached record for [username] (any casing) so the next
+/// `peerProvider` read re-fetches the peer's current key bundle
+/// (`GET /keys/:peer` via `/users/:username`). Called on chat open.
+void evictPeerCache(String username) {
+  final key = username.trim().toLowerCase();
+  _peerCache.removeWhere((k, _) => k.trim().toLowerCase() == key);
+}
+
 /// Platform app-data dir. Web has no filesystem, so use an inert fallback.
 Future<String> resolveAppDataDir() async {
   try {
@@ -65,7 +73,11 @@ final pqIdentityProvider = FutureProvider<IdentityInfo>((ref) async {
 
 /// Fetched-and-cached peer record, including its PQ public key.
 final peerProvider = FutureProvider.family<User?, String>((ref, username) async {
-  final cached = _peerCache[username];
+  // Cache key is case-insensitive: 'ANDSNAP', 'andsnap' and the canonical
+  // casing must all hit the same record (and a stale-key entry evicted
+  // under one casing must not survive under another).
+  final cacheKey = username.trim().toLowerCase();
+  final cached = _peerCache[username] ?? _peerCache[cacheKey];
   if (cached != null) return cached;
   try {
     final response =
@@ -75,7 +87,7 @@ final peerProvider = FutureProvider.family<User?, String>((ref, username) async 
     final raw = (response.data?['user'] as Map?)?.cast<String, dynamic>();
     if (raw == null) return cached;
     final peer = User.fromJson(raw);
-    if (peer.username.isNotEmpty) _peerCache[username] = peer;
+    if (peer.username.isNotEmpty) _peerCache[cacheKey] = peer;
     return peer;
   } on Object {
     return cached;

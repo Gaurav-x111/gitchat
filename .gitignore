@@ -28,3 +28,4 @@ Gitignore rules
 .dev.vars*
 .env*
 apps/client/android/app/google-services.json
+dist/

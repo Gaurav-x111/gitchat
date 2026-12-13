@@ -11,6 +11,11 @@
 /// `doh_http_adapter_io.dart`).
 library;
 
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:shared_preferences/shared_preferences.dart';
+
 /// Fetches and decodes a DoH JSON response. Implemented with `dart:io` in
 /// `doh_http_adapter_io.dart`; injectable so tests never touch the network.
 typedef DohJsonFetcher = Future<Map<String, dynamic>?> Function(Uri uri);
@@ -18,13 +23,71 @@ typedef DohJsonFetcher = Future<Map<String, dynamic>?> Function(Uri uri);
 class DohResolver {
   DohResolver({
     this.fetcher,
-    this.cacheTtl = const Duration(minutes: 5),
+    this.cacheTtl = const Duration(minutes: 10),
   });
 
   final DohJsonFetcher? fetcher;
   final Duration cacheTtl;
 
   final Map<String, _CacheEntry> _cache = {};
+
+  SharedPreferences? _prefs;
+
+  static const String prefsKey = 'doh_ip_cache_v1';
+
+  /// Attach SharedPreferences persistence: seeds the in-memory cache from
+  /// the persisted (unexpired) entries synchronously, and persists every
+  /// fresh resolution afterwards. Restarted apps then pay 0ms DNS for
+  /// `*.workers.dev` hosts within the TTL window.
+  void attachPersistence(SharedPreferences prefs) {
+    _prefs = prefs;
+    loadPersistedCache(prefs);
+  }
+
+  void loadPersistedCache(SharedPreferences prefs) {
+    try {
+      final raw = prefs.getString(prefsKey);
+      if (raw == null || raw.isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      final now = DateTime.now();
+      for (final entry in decoded.entries) {
+        if (entry.value is! Map) continue;
+        final value = (entry.key as Object).toString();
+        final map = (entry.value as Map).cast<String, dynamic>();
+        final ips = (map['ips'] as List?)
+            ?.map((e) => e.toString())
+            .where(isValidIpv4)
+            .toList();
+        final expiresMs = (map['expiresAt'] as num?)?.toInt() ?? 0;
+        if (ips == null || ips.isEmpty || expiresMs <= 0) continue;
+        final expiresAt = DateTime.fromMillisecondsSinceEpoch(expiresMs);
+        if (!now.isBefore(expiresAt)) continue;
+        _cache[value.toLowerCase()] = _CacheEntry(ips, expiresAt);
+      }
+    } on Object {
+      // Corrupt/stale persisted cache: fall through to live resolution.
+    }
+  }
+
+  void _persistCache() {
+    final prefs = _prefs;
+    if (prefs == null) return;
+    try {
+      final now = DateTime.now();
+      final out = <String, dynamic>{};
+      for (final entry in _cache.entries) {
+        if (!now.isBefore(entry.value.expiresAt)) continue;
+        out[entry.key] = <String, dynamic>{
+          'ips': entry.value.ips,
+          'expiresAt': entry.value.expiresAt.millisecondsSinceEpoch,
+        };
+      }
+      unawaited(prefs.setString(prefsKey, jsonEncode(out)));
+    } on Object {
+      // Persistence is best-effort; the in-memory cache still applies.
+    }
+  }
 
   static const String cloudflareDohBase = 'https://1.1.1.1/dns-query';
   static const String googleDohBase = 'https://8.8.8.8/resolve';
@@ -122,6 +185,7 @@ class DohResolver {
             ips,
             DateTime.now().add(cacheTtl),
           );
+          _persistCache();
           return ips;
         }
       } on Object {

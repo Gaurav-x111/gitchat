@@ -46,6 +46,8 @@ export function createTestDb() {
   sqlite.exec(readFileSync(join(root, 'migrations/0005_saved_posts.sql'), 'utf8'));
   sqlite.exec(readFileSync(join(root, 'migrations/0006_realtime.sql'), 'utf8'));
   sqlite.exec(readFileSync(join(root, 'migrations/0007_device_tokens.sql'), 'utf8'));
+  sqlite.exec(readFileSync(join(root, 'migrations/0008_post_interactions.sql'), 'utf8'));
+  sqlite.exec(readFileSync(join(root, 'migrations/0009_safety_privacy.sql'), 'utf8'));
   return new FakeD1(sqlite);
 }
 

@@ -1,7 +1,9 @@
 //! Minimal GitChat Cloudflare Worker server
 import { Hono } from 'hono';
 import { registerBotRoutes, tryHandleBotAuthCallback } from './bots/routes';
+import { checkRateLimit } from './bots/rate_limit';
 import { resolveDbUserId } from './bots/store';
+import { secretsEqual } from './lib/crypto';
 import { sendPushToUser } from './push';
 
 export interface Env {
@@ -89,6 +91,13 @@ async function verifyJwt(token: string, secret: string): Promise<Record<string, 
     const key = await importHmacKey(secret, ['verify']);
     const ok = await crypto.subtle.verify('HMAC', key, base64urlDecode(s64), new TextEncoder().encode(signingInput));
     if (!ok) return null;
+    // Defense in depth: recomputed signature must also match under the
+    // constant-time comparator (guards any non-constant-time verify path).
+    const signKey = await importHmacKey(secret, ['sign']);
+    const expected = base64urlEncode(new Uint8Array(
+      await crypto.subtle.sign('HMAC', signKey, new TextEncoder().encode(signingInput)) as ArrayBuffer,
+    ));
+    if (!secretsEqual(expected, s64)) return null;
     const payload = JSON.parse(new TextDecoder().decode(base64urlDecode(p64)));
     if (typeof payload.exp === 'number' && Date.now() >= payload.exp * 1000) return null;
     return payload;
@@ -113,7 +122,8 @@ function getJwtUser(c: any): Record<string, unknown> | null {
 app.use('*', async (c, next) => {
   c.header('X-Content-Type-Options', 'nosniff');
   c.header('X-Frame-Options', 'DENY');
-  c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+  c.header('Referrer-Policy', 'no-referrer');
+  c.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   c.header('Content-Security-Policy', "default-src 'self'");
   c.header('Access-Control-Allow-Origin', '*');
   c.header('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
@@ -121,6 +131,43 @@ app.use('*', async (c, next) => {
   if (c.req.method === 'OPTIONS') return new Response(null, { status: 204 });
   await next();
 });
+
+//! ---------- Sliding-window rate limiting (per-isolate burst guard) ----------
+// Reuses the bots limiter (bots/rate_limit.ts): 429 + Retry-After when a
+// bucket exceeds its per-minute budget. Keys prefer the authenticated
+// JWT subject, then the caller IP, so one abuser cannot exhaust a
+// shared NAT bucket for everyone behind it.
+function rateLimitKey(c: any): string {
+  const jwtUser = getJwtUser(c);
+  const sub = jwtUser?.sub != null ? String(jwtUser.sub) : '';
+  if (sub) return `u:${sub.toLowerCase()}`;
+  const ip = c.req.header('CF-Connecting-IP')
+    ?? c.req.header('X-Forwarded-For')?.split(',')[0]?.trim()
+    ?? 'unknown';
+  return `ip:${ip}`;
+}
+
+function makeRateLimitMiddleware(bucket: string, limit: number) {
+  return async (c: any, next: any) => {
+    const result = checkRateLimit(bucket, rateLimitKey(c), limit, 60_000);
+    if (!result.allowed) {
+      c.header('Retry-After', String(result.retryAfterSec));
+      return c.json({ error: 'Too many requests. Please retry shortly.' }, 429);
+    }
+    await next();
+  };
+}
+
+app.use('/auth/*', makeRateLimitMiddleware('auth', 60));
+app.use('/messages', makeRateLimitMiddleware('messages', 300));
+app.use('/messages/*', makeRateLimitMiddleware('messages', 300));
+app.use('/inbox', makeRateLimitMiddleware('messages', 300));
+app.use('/inbox/*', makeRateLimitMiddleware('messages', 300));
+app.use('/media/upload', makeRateLimitMiddleware('media-upload', 60));
+app.use('/calls/*', makeRateLimitMiddleware('calls', 300));
+app.use('/posts/*', makeRateLimitMiddleware('posts', 300));
+app.use('/explore/posts', makeRateLimitMiddleware('posts', 300));
+app.use('/explore/posts/*', makeRateLimitMiddleware('posts', 300));
 
 //! ---------- Strict JWT auth middleware ----------
 const jwtAuthMiddleware = async (c: any, next: any) => {
@@ -411,6 +458,35 @@ async function findUserByIdentifier(db: D1Database | undefined, identifier: unkn
   }
 }
 
+/// Canonical resolution of any user alias (users.id, github_id, or
+/// case-insensitive username). `allIds` lists every alias a legacy row may
+/// carry in sender_id/recipient_id (canonical uuid, github_id as text, and
+/// the username in either case) so message queries can match with
+/// `sender_id IN (...) AND recipient_id IN (...)` regardless of which alias
+/// the row was written under. Returns null when no row matches.
+async function resolveCanonicalUser(
+  db: D1Database | undefined,
+  identifier: unknown,
+): Promise<{ id: string; username: string; githubId: string | null; allIds: string[]; row: any } | null> {
+  const row = await findUserByIdentifier(db, identifier);
+  if (!row || row.id == null) return null;
+  const id = String(row.id);
+  const username = String(row.username ?? '');
+  const githubId = row.github_id != null ? String(row.github_id) : null;
+  const allIds = Array.from(new Set(
+    [id, githubId, username, username.toLowerCase(), username.toUpperCase(), String(identifier ?? '').trim()]
+      .filter((v): v is string => !!v),
+  ));
+  return { id, username, githubId, allIds, row };
+}
+
+/// SQL fragment + bind args matching `column IN (all aliases...)`.
+function aliasIn(column: string, aliases: string[]): { sql: string; args: string[] } {
+  const clean = Array.from(new Set(aliases.filter(Boolean)));
+  if (clean.length === 0) return { sql: '1 = 0', args: [] };
+  return { sql: `${column} IN (${clean.map(() => '?').join(', ')})`, args: clean };
+}
+
 async function resolveCaller(db: D1Database | undefined, c: any): Promise<any | null> {
   const jwtUser = getJwtUser(c);
   const sub = String(jwtUser?.sub ?? '');
@@ -557,13 +633,16 @@ function messageView(row: any): Record<string, unknown> {
 async function flushQueuedForUser(env: Env, db: D1Database, me: any): Promise<number> {
   await ensureRealtimeSchema(db);
   const now = Date.now();
+  const canonical = await resolveCanonicalUser(db, me?.id ?? me?.username);
+  const aliases = canonical?.allIds ?? [String(me.id ?? ''), String(me.username ?? '')];
+  const recip = aliasIn('recipient_id', aliases);
   let rows: any[] = [];
   try {
     const res = await db.prepare(
       `SELECT * FROM messages WHERE status IN ('sent', 'queued')
-       AND (recipient_id = ? OR (recipient_id IS NULL AND LOWER(recipient_username) = LOWER(?)))
+       AND (${recip.sql} OR LOWER(recipient_username) = LOWER(?))
        ORDER BY created_at ASC, id ASC LIMIT 200`,
-    ).bind(String(me.id), String(me.username)).all<any>();
+    ).bind(...recip.args, String(me.username)).all<any>();
     rows = (res as any).results ?? [];
   } catch { return 0; }
   let flushed = 0;
@@ -573,7 +652,10 @@ async function flushQueuedForUser(env: Env, db: D1Database, me: any): Promise<nu
         .bind('delivered', String(me.id), now, row.id).run();
       flushed++;
       if (row.sender_id) {
-        await notifyHub(env, row.sender_id, {
+        // Notify the sender on their canonical hub even when the stored
+        // sender_id is a legacy alias (github_id / username).
+        const sender = await resolveCanonicalUser(db, row.sender_id).catch(() => null);
+        await notifyHub(env, sender?.id ?? row.sender_id, {
           type: 'message.status', message_id: row.id,
           client_message_id: row.client_message_id ?? null,
           status: 'delivered', from: me.username, to: row.sender_username,
@@ -648,10 +730,13 @@ function explorePostView(row: any): Record<string, unknown> {
     link_url: linkMeta?.url ?? null,
     like_count: Number(row.like_count ?? 0),
     likes_count: Number(row.like_count ?? 0),
+    likesCount: Number(row.like_count ?? 0),
     comment_count: Number(row.comment_count ?? 0),
     comments_count: Number(row.comment_count ?? 0),
+    commentsCount: Number(row.comment_count ?? 0),
     is_liked: Number(row.liked_flag ?? 0) > 0,
     liked_by_me: Number(row.liked_flag ?? 0) > 0,
+    likedByMe: Number(row.liked_flag ?? 0) > 0,
     saved_by_me: Number(row.saved_flag ?? 0) > 0,
     savedByMe: Number(row.saved_flag ?? 0) > 0,
     created_at: createdIso,
@@ -721,6 +806,8 @@ function scheduleMentionRegistration(c: any, db: D1Database, opts: Parameters<ty
 
 function exploreCommentView(row: any): Record<string, unknown> {
   const createdIso = new Date(Number(row.created_at)).toISOString();
+  const mediaUrl = row.media_url ?? null;
+  const mediaType = row.media_type ?? null;
   return {
     id: row.id,
     post_id: row.post_id,
@@ -729,9 +816,42 @@ function exploreCommentView(row: any): Record<string, unknown> {
     authorUsername: row.author_username,
     body: row.body,
     content: row.body,
+    media_url: mediaUrl,
+    mediaUrl,
+    media_type: mediaType,
+    mediaType,
+    media_name: row.media_name ?? null,
+    mediaName: row.media_name ?? null,
     created_at: createdIso,
     createdAt: createdIso,
   };
+}
+
+/// Idempotent runtime schema for post interactions (migration 0008):
+/// creates post_likes/post_comments/media_uploads if missing and adds
+/// media columns to the legacy comments table. Safe to call repeatedly;
+/// each ALTER failure (column exists) is swallowed.
+let postInteractionsSchemaReady = false;
+async function ensurePostInteractionSchema(db: D1Database | undefined): Promise<void> {
+  if (!db || postInteractionsSchemaReady) return;
+  try {
+    await db.prepare(`CREATE TABLE IF NOT EXISTS post_likes (
+      post_id TEXT NOT NULL, user_id TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (post_id, user_id))`).run();
+    await db.prepare('CREATE INDEX IF NOT EXISTS idx_post_likes_post ON post_likes(post_id)').run();
+    await db.prepare(`CREATE TABLE IF NOT EXISTS post_comments (
+      id TEXT PRIMARY KEY, post_id TEXT NOT NULL, author_id TEXT NOT NULL,
+      body TEXT NOT NULL DEFAULT '', media_url TEXT, media_type TEXT, media_name TEXT,
+      created_at INTEGER NOT NULL DEFAULT 0)`).run();
+    await db.prepare('CREATE INDEX IF NOT EXISTS idx_post_comments_post ON post_comments(post_id)').run();
+    await db.prepare(`CREATE TABLE IF NOT EXISTS media_uploads (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL, content_type TEXT NOT NULL,
+      file_name TEXT, data_base64 TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))`).run();
+  } catch { /* dev DB without DDL rights: migration 0008 covers prod */ }
+  for (const col of ['media_url TEXT', 'media_type TEXT', 'media_name TEXT']) {
+    try { await db.prepare(`ALTER TABLE comments ADD COLUMN ${col}`).run(); } catch { /* exists */ }
+  }
+  postInteractionsSchemaReady = true;
 }
 
 async function exploreViewer(c: any): Promise<{ userId: string | null; username: string }> {
@@ -756,7 +876,7 @@ async function exploreAuthedUser(c: any) {
   let row: any = null;
   try {
     row = await db.prepare(
-      'SELECT id, username, github_id FROM users WHERE id = ? OR username = ? OR CAST(github_id AS TEXT) = ? LIMIT 1',
+      'SELECT id, username, github_id FROM users WHERE id = ? OR LOWER(username) = LOWER(?) OR CAST(github_id AS TEXT) = ? LIMIT 1',
     ).bind(String(userId), String(username ?? userId), githubId).first<any>();
   } catch { /* table shape variant */ }
   if (!row) return null;
@@ -856,9 +976,10 @@ app.patch('/explore/posts/:id', jwtAuthMiddleware, async (c) => {
   return c.json({ success: true, post: explorePostView(row) });
 });
 
-app.post('/explore/posts/:id/like', jwtAuthMiddleware, async (c) => {
+async function handlePostLike(c: any, forced?: boolean) {
   const auth = await exploreAuthedUser(c);
   if (!auth) return c.json({ error: 'User not found' }, 401);
+  await ensurePostInteractionSchema(auth.db);
   const postId = c.req.param('id');
   const post = await auth.db.prepare('SELECT id FROM posts WHERE id = ?').bind(postId).first();
   if (!post) return c.json({ error: 'Post not found' }, 404);
@@ -867,38 +988,74 @@ app.post('/explore/posts/:id/like', jwtAuthMiddleware, async (c) => {
     .prepare('SELECT post_id FROM likes WHERE post_id = ? AND user_id = ?')
     .bind(postId, auth.userId)
     .first();
-  const desired = typeof body?.liked === 'boolean' ? body.liked : !existing;
+  const desired = forced ?? (typeof body?.liked === 'boolean' ? body.liked : !existing);
   if (desired && !existing) {
-    await auth.db.prepare('INSERT INTO likes (post_id, user_id, created_at) VALUES (?, ?, ?)')
+    await auth.db.prepare('INSERT OR IGNORE INTO likes (post_id, user_id, created_at) VALUES (?, ?, ?)')
       .bind(postId, auth.userId, Date.now()).run();
+    // Dual-write the canonical post_likes table (migration 0008).
+    try {
+      await auth.db.prepare('INSERT OR IGNORE INTO post_likes (post_id, user_id) VALUES (?, ?)')
+        .bind(postId, auth.userId).run();
+    } catch { /* pre-0008 DB: legacy table remains authoritative */ }
   } else if (!desired && existing) {
     await auth.db.prepare('DELETE FROM likes WHERE post_id = ? AND user_id = ?')
       .bind(postId, auth.userId).run();
+    try {
+      await auth.db.prepare('DELETE FROM post_likes WHERE post_id = ? AND user_id = ?')
+        .bind(postId, auth.userId).run();
+    } catch { /* pre-0008 DB */ }
   }
   const countRow = await auth.db
     .prepare('SELECT COUNT(*) AS n FROM likes WHERE post_id = ?')
     .bind(postId).first<any>();
   const likeCount = Number(countRow?.n ?? 0);
   await auth.db.prepare('UPDATE posts SET like_count = ? WHERE id = ?').bind(likeCount, postId).run();
-  return c.json({ ok: true, liked: desired, like_count: likeCount, likes_count: likeCount });
-});
+  return c.json({
+    ok: true, liked: desired, likedByMe: desired,
+    like_count: likeCount, likes_count: likeCount, likesCount: likeCount,
+  });
+}
 
-app.post('/explore/posts/:id/comments', jwtAuthMiddleware, async (c) => {
+app.post('/explore/posts/:id/like', jwtAuthMiddleware, (c) => handlePostLike(c));
+app.post('/posts/:id/like', jwtAuthMiddleware, (c) => handlePostLike(c));
+app.delete('/explore/posts/:id/like', jwtAuthMiddleware, (c) => handlePostLike(c, false));
+app.delete('/posts/:id/like', jwtAuthMiddleware, (c) => handlePostLike(c, false));
+
+async function handleCreateComment(c: any) {
   const auth = await exploreAuthedUser(c);
   if (!auth) return c.json({ error: 'User not found' }, 401);
+  await ensurePostInteractionSchema(auth.db);
   const postId = c.req.param('id');
   const post = await auth.db.prepare('SELECT id FROM posts WHERE id = ?').bind(postId).first();
   if (!post) return c.json({ error: 'Post not found' }, 404);
   const body = await c.req.json().catch(() => ({}));
   const content = String(body?.body ?? body?.content ?? '').trim();
-  if (!content) return c.json({ error: 'Comment body is required' }, 400);
+  const rawMediaType = String(body?.media_type ?? body?.mediaType ?? '').trim().toLowerCase();
+  const mediaType = rawMediaType === 'photo' ? 'image' : rawMediaType;
+  const mediaUrlRaw = body?.media_url ?? body?.mediaUrl ?? null;
+  const mediaUrl = mediaUrlRaw != null && String(mediaUrlRaw).trim() ? String(mediaUrlRaw).trim() : null;
+  const mediaNameRaw = body?.media_name ?? body?.mediaName ?? null;
+  const mediaName = mediaNameRaw != null && String(mediaNameRaw).trim() ? String(mediaNameRaw).trim().slice(0, 200) : null;
+  if (mediaType && !['image', 'gif', 'file'].includes(mediaType)) {
+    return c.json({ error: 'Invalid media_type' }, 400);
+  }
+  if (!content && !mediaUrl) return c.json({ error: 'Comment body is required' }, 400);
   if (content.length > 500) return c.json({ error: 'Comment must be 500 characters or fewer' }, 400);
+  if (mediaUrl && mediaUrl.length > 2000) return c.json({ error: 'media_url is too long' }, 413);
   const id = crypto.randomUUID();
   const createdAt = Date.now();
+  const effectiveMediaType = mediaUrl
+    ? (['image', 'gif', 'file'].includes(mediaType) ? mediaType : 'image')
+    : null;
   await auth.db
-    .prepare('INSERT INTO comments (id, post_id, author_id, body, created_at) VALUES (?, ?, ?, ?, ?)')
-    .bind(id, postId, auth.userId, content, createdAt)
+    .prepare('INSERT INTO comments (id, post_id, author_id, body, media_url, media_type, media_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind(id, postId, auth.userId, content, mediaUrl, effectiveMediaType, mediaName, createdAt)
     .run();
+  try {
+    await auth.db.prepare('INSERT OR IGNORE INTO post_comments (id, post_id, author_id, body, media_url, media_type, media_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(id, postId, auth.userId, content, mediaUrl, effectiveMediaType, mediaName, createdAt)
+      .run();
+  } catch { /* pre-0008 DB */ }
   const countRow = await auth.db
     .prepare('SELECT COUNT(*) AS n FROM comments WHERE post_id = ?')
     .bind(postId).first<any>();
@@ -907,26 +1064,34 @@ app.post('/explore/posts/:id/comments', jwtAuthMiddleware, async (c) => {
   scheduleMentionRegistration(c, auth.db, {
     authorId: auth.userId, postId, commentId: id, text: content, createdAt,
   });
+  const createdIso = new Date(createdAt).toISOString();
   return c.json({
     ok: true,
     success: true,
     comment_count: commentCount,
     comments_count: commentCount,
+    commentsCount: commentCount,
     comment: {
       id, post_id: postId, author_id: auth.userId, author_username: auth.username,
       authorUsername: auth.username, body: content, content,
-      created_at: new Date(createdAt).toISOString(), createdAt: new Date(createdAt).toISOString(),
+      media_url: mediaUrl, mediaUrl, media_type: effectiveMediaType, mediaType: effectiveMediaType,
+      media_name: mediaName, mediaName,
+      created_at: createdIso, createdAt: createdIso,
     },
   }, 201);
-});
+}
+
+app.post('/explore/posts/:id/comments', jwtAuthMiddleware, handleCreateComment);
+app.post('/posts/:id/comments', jwtAuthMiddleware, handleCreateComment);
 
 app.patch('/explore/posts/:id/comments/:commentId', jwtAuthMiddleware, async (c) => {
   const auth = await exploreAuthedUser(c);
   if (!auth) return c.json({ error: 'User not found' }, 401);
   const postId = c.req.param('id');
   const commentId = c.req.param('commentId');
+  await ensurePostInteractionSchema(auth.db);
   const selectComment = `
-    SELECT c.id, c.post_id, c.author_id, c.body, c.created_at, u.username AS author_username
+    SELECT c.id, c.post_id, c.author_id, c.body, c.media_url, c.media_type, c.media_name, c.created_at, u.username AS author_username
        FROM comments c JOIN users u ON u.id = c.author_id
       WHERE c.id = ? AND c.post_id = ?`;
   const existing = await auth.db.prepare(selectComment).bind(commentId, postId).first<any>();
@@ -960,13 +1125,16 @@ app.delete('/explore/posts/:id/comments/:commentId', jwtAuthMiddleware, async (c
   if (!existing) return c.json({ error: 'Comment not found' }, 404);
   if (!exploreIsAuthor(existing, auth)) return c.json({ error: 'Only the author can delete this comment' }, 403);
   await auth.db.prepare('DELETE FROM comments WHERE id = ?').bind(commentId).run();
+  try {
+    await auth.db.prepare('DELETE FROM post_comments WHERE id = ?').bind(commentId).run();
+  } catch { /* pre-0008 DB */ }
   const countRow = await auth.db
     .prepare('SELECT COUNT(*) AS n FROM comments WHERE post_id = ?')
     .bind(postId)
     .first<any>();
   const commentCount = Number(countRow?.n ?? 0);
   await auth.db.prepare('UPDATE posts SET comment_count = ? WHERE id = ?').bind(commentCount, postId).run();
-  return c.json({ ok: true, success: true, comments_count: commentCount, comment_count: commentCount });
+  return c.json({ ok: true, success: true, comments_count: commentCount, commentsCount: commentCount, comment_count: commentCount });
 });
 
 app.post('/explore/posts/:id/save', jwtAuthMiddleware, async (c) => {
@@ -1013,6 +1181,10 @@ app.delete('/explore/posts/:id', jwtAuthMiddleware, async (c) => {
   // Explicit child cleanup (do not rely solely on FK cascade in D1).
   await auth.db.prepare('DELETE FROM likes WHERE post_id = ?').bind(postId).run();
   await auth.db.prepare('DELETE FROM comments WHERE post_id = ?').bind(postId).run();
+  try {
+    await auth.db.prepare('DELETE FROM post_likes WHERE post_id = ?').bind(postId).run();
+    await auth.db.prepare('DELETE FROM post_comments WHERE post_id = ?').bind(postId).run();
+  } catch { /* pre-0008 DB */ }
   await auth.db.prepare('DELETE FROM posts WHERE id = ?').bind(postId).run();
   return c.json({ ok: true, deleted_id: postId, deleted: postId });
 });
@@ -1021,7 +1193,7 @@ app.delete('/explore/posts/:id', jwtAuthMiddleware, async (c) => {
 app.use('/explore', optionalAuthMiddleware);
 app.use('/explore/*', optionalAuthMiddleware);
 
-app.get('/explore/posts', async (c) => {
+async function handleListPosts(c: any) {
   const db = c.env.GITCHAT_D1 as D1Database | undefined;
   if (!db) return c.json({ posts: [], total: 0 });
   const { userId } = await exploreViewer(c);
@@ -1029,9 +1201,15 @@ app.get('/explore/posts', async (c) => {
   if (!Number.isFinite(limit) || limit <= 0) limit = 20;
   limit = Math.min(50, Math.floor(limit));
   const before = c.req.query('before');
+  await ensureSafetySchema(db);
+  const viewer = userId ?? '';
   const rows = await db
-    .prepare(`${EXPLORE_POST_SELECT} ORDER BY p.created_at DESC, p.id DESC LIMIT ?`)
-    .bind(userId ?? '', userId ?? '', limit)
+    .prepare(`${EXPLORE_POST_SELECT}
+       WHERE NOT EXISTS (SELECT 1 FROM user_blocks b
+         WHERE (b.blocker_id = ? AND b.blocked_id = p.author_id)
+            OR (b.blocker_id = p.author_id AND b.blocked_id = ?))
+       ORDER BY p.created_at DESC, p.id DESC LIMIT ?`)
+    .bind(viewer, viewer, viewer, viewer, limit)
     .all<any>();
   let all = rows.results ?? [];
   if (before) {
@@ -1040,9 +1218,11 @@ app.get('/explore/posts', async (c) => {
   }
   const page = all.slice(0, limit);
   return c.json({ posts: page.map(explorePostView), total: all.length });
-});
+}
+app.get('/explore/posts', handleListPosts);
+app.get('/posts', optionalAuthMiddleware, handleListPosts);
 
-app.get('/explore/posts/:id', async (c) => {
+async function handlePostDetail(c: any) {
   const db = c.env.GITCHAT_D1 as D1Database | undefined;
   if (!db) return c.json({ error: 'Post not found' }, 404);
   const { userId } = await exploreViewer(c);
@@ -1052,9 +1232,10 @@ app.get('/explore/posts/:id', async (c) => {
     .bind(userId ?? '', userId ?? '', postId)
     .first<any>();
   if (!row) return c.json({ error: 'Post not found' }, 404);
+  await ensurePostInteractionSchema(db);
   const commentRows = await db
     .prepare(
-      `SELECT c.id, c.post_id, c.author_id, c.body, c.created_at, u.username AS author_username
+      `SELECT c.id, c.post_id, c.author_id, c.body, c.media_url, c.media_type, c.media_name, c.created_at, u.username AS author_username
          FROM comments c JOIN users u ON u.id = c.author_id
         WHERE c.post_id = ? ORDER BY c.created_at ASC, c.id ASC`,
     )
@@ -1064,16 +1245,20 @@ app.get('/explore/posts/:id', async (c) => {
   const post = explorePostView(row);
   post.comments_count = comments.length;
   post.comment_count = comments.length;
+  post.commentsCount = comments.length;
   return c.json({ post, comments, total: comments.length });
-});
+}
+app.get('/explore/posts/:id', handlePostDetail);
+app.get('/posts/:id', optionalAuthMiddleware, handlePostDetail);
 
-app.get('/explore/posts/:id/comments', async (c) => {
+async function handleListComments(c: any) {
   const db = c.env.GITCHAT_D1 as D1Database | undefined;
   if (!db) return c.json({ comments: [], total: 0 });
   const postId = c.req.param('id');
+  await ensurePostInteractionSchema(db);
   const commentRows = await db
     .prepare(
-      `SELECT c.id, c.post_id, c.author_id, c.body, c.created_at, u.username AS author_username
+      `SELECT c.id, c.post_id, c.author_id, c.body, c.media_url, c.media_type, c.media_name, c.created_at, u.username AS author_username
          FROM comments c JOIN users u ON u.id = c.author_id
         WHERE c.post_id = ? ORDER BY c.created_at ASC, c.id ASC`,
     )
@@ -1081,7 +1266,9 @@ app.get('/explore/posts/:id/comments', async (c) => {
     .all<any>();
   const comments = (commentRows.results ?? []).map(exploreCommentView);
   return c.json({ comments, total: comments.length });
-});
+}
+app.get('/explore/posts/:id/comments', handleListComments);
+app.get('/posts/:id/comments', optionalAuthMiddleware, handleListComments);
 
 app.get('/explore/mentions', async (c) => {
   const db = c.env.GITCHAT_D1 as D1Database | undefined;
@@ -1185,6 +1372,133 @@ app.post('/explore/unfurl', async (c) => {
 });
 
 
+//! ---------- Media uploads (comment/post attachments, no external hosting) ----------
+const MEDIA_UPLOAD_MAX_BYTES = 4 * 1024 * 1024;
+
+function mediaTypeFor(contentType: string, fileName: string): string {
+  const ct = String(contentType || '').toLowerCase();
+  const name = String(fileName || '').toLowerCase();
+  if (ct === 'image/gif' || name.endsWith('.gif')) return 'gif';
+  if (ct.startsWith('image/')) return 'image';
+  return 'file';
+}
+
+const ALLOWED_MEDIA_CONTENT_TYPES = new Set([
+  'image/jpeg', 'image/png', 'image/webp', 'image/gif', 'application/pdf',
+]);
+
+function normalizeContentType(raw: string): string {
+  const ct = String(raw || '').toLowerCase().split(';')[0].trim();
+  return ct === 'image/jpg' ? 'image/jpeg' : ct;
+}
+
+/** Magic-byte sniff: declared Content-Type must match the file header. */
+function matchesMediaMagic(bytes: Uint8Array, contentType: string): boolean {
+  const startsWith = (sig: number[], offset = 0) =>
+    sig.every((b, i) => bytes[offset + i] === b);
+  switch (contentType) {
+    case 'image/png':
+      return startsWith([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    case 'image/jpeg':
+      return startsWith([0xff, 0xd8, 0xff]);
+    case 'image/gif':
+      return startsWith([0x47, 0x49, 0x46, 0x38]); // GIF8
+    case 'image/webp':
+      return startsWith([0x52, 0x49, 0x46, 0x46]) && startsWith([0x57, 0x45, 0x42, 0x50], 8);
+    case 'application/pdf':
+      return startsWith([0x25, 0x50, 0x44, 0x46, 0x2d]); // %PDF-
+    default:
+      return false;
+  }
+}
+
+function decodeBase64Bytes(dataBase64: string): Uint8Array | null {
+  try {
+    const bin = atob(dataBase64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function encodeBase64Bytes(bytes: Uint8Array): string {
+  let binary = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
+app.post('/media/upload', jwtAuthMiddleware, async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db) return c.json({ error: 'Media storage unavailable' }, 503);
+  const auth = await exploreAuthedUser(c);
+  if (!auth) return c.json({ error: 'User not found' }, 401);
+  const body = await c.req.json().catch(() => ({}));
+  let dataBase64 = String(body?.dataBase64 ?? body?.data_base64 ?? body?.data ?? '');
+  const contentType = normalizeContentType(
+    String(body?.contentType ?? body?.content_type ?? ''),
+  );
+  const fileName = String(body?.fileName ?? body?.file_name ?? '').slice(0, 200) || null;
+  // Stored-XSS guard: only raster images + PDF, never SVG/HTML/script types.
+  if (contentType === 'image/svg+xml' || contentType === 'text/html' || !ALLOWED_MEDIA_CONTENT_TYPES.has(contentType)) {
+    return c.json({ error: 'Unsupported media type' }, 400);
+  }
+  const dataUriMatch = dataBase64.match(/^data:[^;,]*;base64,(.*)$/s);
+  if (dataUriMatch) dataBase64 = dataUriMatch[1];
+  dataBase64 = dataBase64.replace(/\s/g, '');
+  if (!dataBase64) return c.json({ error: 'dataBase64 is required' }, 400);
+  // Reject before decoding: base64 expands ~4/3 over the raw bytes.
+  const approxBytes = Math.floor((dataBase64.length * 3) / 4);
+  if (approxBytes > MEDIA_UPLOAD_MAX_BYTES) {
+    return c.json({ error: 'File is too large (max 4 MB)' }, 413);
+  }
+  const bytes = decodeBase64Bytes(dataBase64);
+  if (!bytes) return c.json({ error: 'dataBase64 is not valid base64' }, 400);
+  if (bytes.length > MEDIA_UPLOAD_MAX_BYTES) {
+    return c.json({ error: 'File is too large (max 4 MB)' }, 413);
+  }
+  if (!matchesMediaMagic(bytes, contentType)) {
+    return c.json({ error: 'File content does not match declared Content-Type' }, 400);
+  }
+  await ensurePostInteractionSchema(db);
+  const id = crypto.randomUUID();
+  await db.prepare(
+    'INSERT INTO media_uploads (id, user_id, content_type, file_name, data_base64) VALUES (?, ?, ?, ?, ?)',
+  ).bind(id, auth.userId, contentType, fileName, encodeBase64Bytes(bytes)).run();
+  const mediaType = mediaTypeFor(contentType, fileName ?? '');
+  return c.json({ ok: true, id, url: `/media/${id}`, mediaType, media_type: mediaType }, 201);
+});
+
+app.get('/media/:id', async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db) return c.json({ error: 'Media not found' }, 404);
+  await ensurePostInteractionSchema(db);
+  const id = String(c.req.param('id') ?? '');
+  if (!id || id.length > 80) return c.json({ error: 'Media not found' }, 404);
+  const row = await db.prepare('SELECT content_type, data_base64 FROM media_uploads WHERE id = ? LIMIT 1')
+    .bind(id).first<any>();
+  if (!row) return c.json({ error: 'Media not found' }, 404);
+  let bytes: Uint8Array;
+  try {
+    const bin = atob(String(row.data_base64));
+    bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  } catch {
+    return c.json({ error: 'Media corrupt' }, 500);
+  }
+  c.header('Content-Type', String(row.content_type || 'application/octet-stream'));
+  c.header('Content-Security-Policy', "default-src 'none'; sandbox");
+  c.header('X-Content-Type-Options', 'nosniff');
+  c.header('Cache-Control', 'public, max-age=31536000, immutable');
+  c.header('Content-Length', String(bytes.length));
+  c.header('Content-Disposition', 'inline');
+  return c.body(bytes.buffer as ArrayBuffer);
+});
+
 //! ---------- GitHub Following ----------
 app.get('/github/following', jwtAuthMiddleware, async (c) => {
   const jwtUser = getJwtUser(c);
@@ -1263,6 +1577,31 @@ app.put('/users/node', jwtAuthMiddleware, async (c) => {
 });
 
 //! ---------- Canonical user lookup: id | github_id | LOWER(login) ----------
+async function handleBlockedList(c: any) {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db) return c.json({ blocked: [] });
+  await ensureSafetySchema(db);
+  const me = await resolveCaller(db, c);
+  if (!me) return c.json({ blocked: [] });
+  let rows: any[] = [];
+  try {
+    const res = await db.prepare(
+      `SELECT b.blocked_id, u.username, u.avatar_url, b.created_at
+         FROM user_blocks b JOIN users u ON u.id = b.blocked_id
+        WHERE b.blocker_id = ? ORDER BY b.created_at DESC`,
+    ).bind(String(me.id)).all<any>();
+    rows = (res as any).results ?? [];
+  } catch { rows = []; }
+  return c.json({
+    ok: true,
+    blocked: rows.map((r: any) => ({
+      user_id: r.blocked_id, blocked_id: r.blocked_id,
+      username: r.username, login: r.username, avatar_url: r.avatar_url ?? null,
+    })),
+  });
+}
+app.get('/users/blocked', jwtAuthMiddleware, handleBlockedList);
+
 app.get('/users/:identifier', jwtAuthMiddleware, async (c) => {
   const db = c.env.GITCHAT_D1 as D1Database | undefined;
   const row = await findUserByIdentifier(db, c.req.param('identifier'));
@@ -1320,9 +1659,17 @@ async function storeMessage(c: any, body: any): Promise<any> {
   const db = c.env.GITCHAT_D1 as D1Database | undefined;
   await ensureRealtimeSchema(db);
   const recipientKey = body?.recipient_username ?? body?.recipient_id ?? body?.to ?? body?.recipient;
-  const me = await resolveCaller(db, c);
-  const senderUsername = String(me?.username ?? body?.sender_username ?? body?.sender_login ?? getJwtUser(c)?.sub ?? '');
-  const recipient = recipientKey != null ? await findUserByIdentifier(db, recipientKey) : null;
+  // Resolve BOTH sides canonically (id | github_id | LOWER(username)) so a
+  // message addressed to 'ANDSNAP', a github_id, or a stale casing is stored
+  // under the recipient's canonical users.id and pushed to that user's hub.
+  // (created_at stays epoch-ms: the INTEGER column + every client parser
+  // expect a number; ISO text would break ordering/cursors.)
+  const caller = await resolveCaller(db, c);
+  const sender = caller ? await resolveCanonicalUser(db, caller.id) : null;
+  const me = sender?.row ?? caller;
+  const senderUsername = String(sender?.username ?? me?.username ?? body?.sender_username ?? body?.sender_login ?? getJwtUser(c)?.sub ?? '');
+  const recipientCanon = recipientKey != null ? await resolveCanonicalUser(db, recipientKey) : null;
+  const recipient = recipientCanon?.row ?? null;
   const now = Date.now();
   const id = crypto.randomUUID();
   const status = recipient ? 'sent' : 'queued';
@@ -1363,8 +1710,136 @@ async function storeMessage(c: any, body: any): Promise<any> {
   return { row, recipient, recipientOnline };
 }
 
+//! ---------- Safety & privacy: blocks, reports, account wipe ----------
+let safetySchemaReady = false;
+async function ensureSafetySchema(db: D1Database | undefined): Promise<void> {
+  if (!db || safetySchemaReady) return;
+  try {
+    await db.prepare(`CREATE TABLE IF NOT EXISTS user_blocks (
+      blocker_id TEXT NOT NULL, blocked_id TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (blocker_id, blocked_id))`).run();
+    await db.prepare('CREATE INDEX IF NOT EXISTS idx_user_blocks_blocker ON user_blocks(blocker_id)').run();
+    await db.prepare('CREATE INDEX IF NOT EXISTS idx_user_blocks_blocked ON user_blocks(blocked_id)').run();
+    await db.prepare(`CREATE TABLE IF NOT EXISTS user_reports (
+      id TEXT PRIMARY KEY, reporter_id TEXT NOT NULL, target_user_id TEXT NOT NULL,
+      reason TEXT NOT NULL, details TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')))`).run();
+    await db.prepare('CREATE INDEX IF NOT EXISTS idx_user_reports_target ON user_reports(target_user_id)').run();
+  } catch { /* migration 0009 covers prod */ }
+  safetySchemaReady = true;
+}
+
+async function isBlockedBetween(db: D1Database | undefined, aId: string, bId: string): Promise<boolean> {
+  if (!db || !aId || !bId || aId === bId) return false;
+  await ensureSafetySchema(db);
+  try {
+    const row = await db.prepare(
+      'SELECT 1 AS x FROM user_blocks WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?) LIMIT 1',
+    ).bind(aId, bId, bId, aId).first<any>();
+    return !!row;
+  } catch { return false; }
+}
+
+async function callerBlockedWith(c: any, recipientKey: unknown): Promise<boolean> {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db || recipientKey == null) return false;
+  const me = await resolveCaller(db, c);
+  const target = await resolveCanonicalUser(db, recipientKey);
+  if (!me || !target) return false;
+  return isBlockedBetween(db, String(me.id), target.id);
+}
+
+app.post('/users/:identifier/block', jwtAuthMiddleware, async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db) return c.json({ error: 'Unavailable' }, 503);
+  await ensureSafetySchema(db);
+  const me = await resolveCaller(db, c);
+  if (!me) return c.json({ error: 'User not found' }, 404);
+  const target = await resolveCanonicalUser(db, c.req.param('identifier'));
+  if (!target) return c.json({ error: 'User not found' }, 404);
+  if (target.id === String(me.id)) return c.json({ error: 'You cannot block yourself' }, 400);
+  await db.prepare('INSERT OR IGNORE INTO user_blocks (blocker_id, blocked_id) VALUES (?, ?)')
+    .bind(String(me.id), target.id).run();
+  return c.json({ ok: true, blocked: true, blocked_id: target.id, username: target.username });
+});
+
+app.delete('/users/:identifier/block', jwtAuthMiddleware, async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db) return c.json({ ok: true, blocked: false });
+  await ensureSafetySchema(db);
+  const me = await resolveCaller(db, c);
+  const target = me ? await resolveCanonicalUser(db, c.req.param('identifier')) : null;
+  if (me && target) {
+    await db.prepare('DELETE FROM user_blocks WHERE blocker_id = ? AND blocked_id = ?')
+      .bind(String(me.id), target.id).run();
+  }
+  return c.json({ ok: true, blocked: false });
+});
+
+app.post('/reports', jwtAuthMiddleware, async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db) return c.json({ error: 'Unavailable' }, 503);
+  await ensureSafetySchema(db);
+  const me = await resolveCaller(db, c);
+  if (!me) return c.json({ error: 'User not found' }, 404);
+  const body = await c.req.json().catch(() => ({}));
+  const targetKey = body?.target_user_id ?? body?.targetUserId ?? body?.target ?? body?.target_username ?? body?.username;
+  const reason = String(body?.reason ?? '').trim().slice(0, 500);
+  if (!reason) return c.json({ error: 'Report reason is required' }, 400);
+  const target = targetKey != null ? await resolveCanonicalUser(db, targetKey) : null;
+  if (!target) return c.json({ error: 'User not found' }, 404);
+  const details = body?.details != null ? String(body.details).slice(0, 2000) : null;
+  const id = crypto.randomUUID();
+  await db.prepare('INSERT INTO user_reports (id, reporter_id, target_user_id, reason, details) VALUES (?, ?, ?, ?, ?)')
+    .bind(id, String(me.id), target.id, reason, details).run();
+  return c.json({
+    ok: true,
+    report: { id, reporter_id: String(me.id), target_user_id: target.id, reason, details },
+  }, 201);
+});
+
+app.delete('/account', jwtAuthMiddleware, async (c) => {
+  const db = c.env.GITCHAT_D1 as D1Database | undefined;
+  if (!db) return c.json({ error: 'Unavailable' }, 503);
+  await ensureSafetySchema(db);
+  await ensurePostInteractionSchema(db);
+  await ensureRealtimeSchema(db);
+  const meRow = await resolveCaller(db, c);
+  const me = meRow ? await resolveCanonicalUser(db, meRow.id) : null;
+  if (!me) return c.json({ error: 'User not found' }, 404);
+  const uid = me.id;
+  const run = async (sql: string, ...args: unknown[]) => {
+    try { await db.prepare(sql).bind(...args).run(); } catch { /* optional table */ }
+  };
+  await run('DELETE FROM media_uploads WHERE user_id = ?', uid);
+  await run('DELETE FROM post_comments WHERE post_id IN (SELECT id FROM posts WHERE author_id = ?)', uid);
+  await run('DELETE FROM comments WHERE post_id IN (SELECT id FROM posts WHERE author_id = ?)', uid);
+  await run('DELETE FROM post_comments WHERE author_id = ?', uid);
+  await run('DELETE FROM comments WHERE author_id = ?', uid);
+  await run('DELETE FROM post_likes WHERE user_id = ? OR post_id IN (SELECT id FROM posts WHERE author_id = ?)', uid, uid);
+  await run('DELETE FROM likes WHERE user_id = ? OR post_id IN (SELECT id FROM posts WHERE author_id = ?)', uid, uid);
+  await run('DELETE FROM saved_posts WHERE user_id = ? OR post_id IN (SELECT id FROM posts WHERE author_id = ?)', uid, uid);
+  await run('DELETE FROM mentions WHERE mentioned_user_id = ? OR author_id = ?', uid, uid);
+  await run('DELETE FROM posts WHERE author_id = ?', uid);
+  const senderIn = aliasIn('sender_id', me.allIds);
+  const recipIn = aliasIn('recipient_id', me.allIds);
+  await run(`DELETE FROM messages WHERE ${senderIn.sql} OR ${recipIn.sql}`, ...senderIn.args, ...recipIn.args);
+  await run('DELETE FROM pending_calls WHERE caller_id = ? OR callee_id = ?', uid, uid);
+  await run('DELETE FROM device_tokens WHERE user_id = ?', uid);
+  await run('DELETE FROM user_blocks WHERE blocker_id = ? OR blocked_id = ?', uid, uid);
+  await run('DELETE FROM user_reports WHERE reporter_id = ? OR target_user_id = ?', uid, uid);
+  await run('DELETE FROM follows WHERE follower_id = ? OR followee_id = ?', uid, uid);
+  await run('DELETE FROM user_repo_links WHERE user_id = ?', uid);
+  await run('DELETE FROM installations WHERE account_login = ?', me.username);
+  await run('DELETE FROM users WHERE id = ?', uid);
+  return c.json({ ok: true, deleted: true });
+});
+
 app.post('/messages', jwtAuthMiddleware, async (c) => {
   const body = await c.req.json().catch(() => ({}));
+  const recipientKey = body?.recipient_username ?? body?.recipient_id ?? body?.to ?? body?.recipient;
+  if (await callerBlockedWith(c, recipientKey)) {
+    return c.json({ error: 'You cannot message this user' }, 403);
+  }
   const { row, recipientOnline } = await storeMessage(c, body);
   return c.json({ ok: true, message: messageView(row), recipient_online: recipientOnline }, 201);
 });
@@ -1372,32 +1847,54 @@ app.post('/messages', jwtAuthMiddleware, async (c) => {
 app.get('/messages/:peer', jwtAuthMiddleware, async (c) => {
   const db = c.env.GITCHAT_D1 as D1Database | undefined;
   await ensureRealtimeSchema(db);
-  const me = await resolveCaller(db, c);
-  const peer = await findUserByIdentifier(db, c.req.param('peer'));
-  const meId = me?.id != null ? String(me.id) : '';
-  const peerId = peer?.id != null ? String(peer.id) : '';
-  if (me) await flushQueuedForUser(c.env, db as D1Database, me);
+  const meRow = await resolveCaller(db, c);
+  const me = meRow ? (await resolveCanonicalUser(db, meRow.id)) : null;
+  const peerCanon = await resolveCanonicalUser(db, c.req.param('peer'));
+  const peer = peerCanon?.row ?? null;
+  const meId = me?.id ?? '';
+  const peerId = peerCanon?.id ?? '';
+  if (me && peerCanon && (await isBlockedBetween(db, me.id, peerCanon.id))) {
+    return c.json({ messages: [], peer: peer ? await userView(c.env, db, peer) : null });
+  }
+  if (me?.row) await flushQueuedForUser(c.env, db as D1Database, me.row);
   const after = String(c.req.query('after') ?? '');
   let rows: any[] = [];
-  if (db && (meId || peerId)) {
+  if (db && (meId || peerId || c.req.param('peer'))) {
     try {
+      // Match across ALL aliases: legacy rows may carry github_id or a
+      // username (any case) in sender_id/recipient_id instead of the
+      // canonical uuid.
+      const meAliases = me?.allIds ?? [meId, String(meRow?.username ?? '')].filter(Boolean);
+      const peerParam = String(c.req.param('peer') ?? '');
+      const peerAliases = peerCanon?.allIds ?? [peerParam].filter(Boolean);
+      const sMe = aliasIn('sender_id', meAliases);
+      const rPeer = aliasIn('recipient_id', peerAliases);
+      const sPeer = aliasIn('sender_id', peerAliases);
+      const rMe = aliasIn('recipient_id', meAliases);
       let sql = `SELECT * FROM messages WHERE (
-        (sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)
+        (${sMe.sql} AND ${rPeer.sql}) OR (${sPeer.sql} AND ${rMe.sql})
         OR (LOWER(sender_username) = LOWER(?) AND LOWER(recipient_username) = LOWER(?))
         OR (LOWER(sender_username) = LOWER(?) AND LOWER(recipient_username) = LOWER(?)))`;
       const args: unknown[] = [
-        meId, peerId, peerId, meId,
-        me?.username ?? '', peer?.username ?? c.req.param('peer'),
-        peer?.username ?? c.req.param('peer'), me?.username ?? '',
+        ...sMe.args, ...rPeer.args, ...sPeer.args, ...rMe.args,
+        me?.username ?? meRow?.username ?? '', peer?.username ?? peerParam,
+        peer?.username ?? peerParam, me?.username ?? meRow?.username ?? '',
       ];
       if (after) {
-        // rowid is monotonic with insertion order; created_at ties (same
-        // millisecond) would make a (created_at, id) cursor skip/dup rows
-        // because ids are random UUIDs.
+        // Primary cursor: a message id (rowid is monotonic with insertion
+        // order; created_at ties would skip/dup rows). Fallback: a
+        // timestamp cursor (epoch-ms number or ISO-8601 text, normalized
+        // with REPLACE(created_at, ' ', 'T')) for legacy clients.
         const cursor = await db.prepare('SELECT rowid AS rid FROM messages WHERE id = ? LIMIT 1').bind(after).first<any>();
         if (cursor) {
           sql += ' AND rowid > ?';
           args.push(cursor.rid);
+        } else if (/^\d{10,}$/.test(after)) {
+          sql += ' AND CAST(created_at AS INTEGER) > ?';
+          args.push(Number(after));
+        } else if (/^\d{4}-\d{2}-\d{2}/.test(after)) {
+          sql += " AND REPLACE(CAST(created_at AS TEXT), ' ', 'T') > ?";
+          args.push(after);
         } else {
           sql += ' AND id != ?';
           args.push(after);
@@ -1408,6 +1905,28 @@ app.get('/messages/:peer', jwtAuthMiddleware, async (c) => {
       rows = (res as any).results ?? [];
     } catch { rows = []; }
   }
+  // Mark any returned 'sent' messages addressed to me as delivered and
+  // notify each sender's canonical hub (flush above covers the common
+  // path; this covers alias rows fetched after the flush snapshot).
+  if (db && me) {
+    for (const row of rows) {
+      const addressedToMe = me.allIds.includes(String(row.recipient_id ?? ''))
+        || String(row.recipient_username ?? '').toLowerCase() === me.username.toLowerCase();
+      if (!addressedToMe || row.status !== 'sent') continue;
+      try {
+        await db.prepare('UPDATE messages SET status = ?, recipient_id = ?, delivered_at = ? WHERE id = ?')
+          .bind('delivered', me.id, Date.now(), row.id).run();
+        row.status = 'delivered';
+        row.recipient_id = me.id;
+        const sender = row.sender_id ? await resolveCanonicalUser(db, row.sender_id).catch(() => null) : null;
+        await notifyHub(c.env, sender?.id ?? row.sender_id, {
+          type: 'message.status', message_id: row.id,
+          client_message_id: row.client_message_id ?? null,
+          status: 'delivered', from: me.username, to: row.sender_username,
+        });
+      } catch { /* best-effort */ }
+    }
+  }
   return c.json({ messages: rows.map(messageView), peer: peer ? await userView(c.env, db, peer) : null });
 });
 
@@ -1417,17 +1936,22 @@ app.get('/conversations', jwtAuthMiddleware, async (c) => {
   const me = await resolveCaller(db, c) ?? await findUserByIdentifier(db, c.req.query('username') ?? '');
   if (!db || !me) return c.json({ conversations: [] });
   await flushQueuedForUser(c.env, db, me);
+  const meAliases = (await resolveCanonicalUser(db, me.id))?.allIds ?? [String(me.id)];
+  const mineIn = aliasIn('sender_id', meAliases);
+  const recipIn = aliasIn('recipient_id', meAliases);
   let rows: any[] = [];
   try {
     const res = await db.prepare(
-      `SELECT * FROM messages WHERE sender_id = ? OR recipient_id = ?
+      `SELECT * FROM messages WHERE ${mineIn.sql} OR ${recipIn.sql}
+       OR LOWER(sender_username) = LOWER(?) OR LOWER(recipient_username) = LOWER(?)
        ORDER BY created_at DESC, id DESC LIMIT 500`,
-    ).bind(String(me.id), String(me.id)).all<any>();
+    ).bind(...mineIn.args, ...recipIn.args, String(me.username ?? ''), String(me.username ?? '')).all<any>();
     rows = (res as any).results ?? [];
   } catch { rows = []; }
   const byPeer = new Map<string, any>();
   for (const row of rows) {
-    const isMine = String(row.sender_id) === String(me.id);
+    const isMine = meAliases.includes(String(row.sender_id))
+      || String(row.sender_username ?? '').toLowerCase() === String(me.username ?? '').toLowerCase();
     const peerId = isMine ? row.recipient_id : row.sender_id;
     const peerName = isMine ? row.recipient_username : row.sender_username;
     const key = String(peerId ?? peerName ?? '').toLowerCase();
@@ -1459,6 +1983,10 @@ app.get('/conversations', jwtAuthMiddleware, async (c) => {
 //! ---------- Inbox Operations (legacy encrypted-inbox compat over /messages) ----------
 app.post('/inbox', jwtAuthMiddleware, async (c) => {
   const body = await c.req.json().catch(() => ({}));
+  const recipientKey = body?.recipient_username ?? body?.recipient_id ?? body?.to ?? body?.recipient;
+  if (await callerBlockedWith(c, recipientKey)) {
+    return c.json({ error: 'You cannot message this user' }, 403);
+  }
   const { row, recipientOnline } = await storeMessage(c, body);
   return c.json({ success: true, ok: true, id: row.id, message_id: row.id, message: messageView(row), recipient_online: recipientOnline }, 201);
 });
@@ -1469,11 +1997,13 @@ app.get('/inbox', jwtAuthMiddleware, async (c) => {
   const me = await resolveCaller(db, c) ?? await findUserByIdentifier(db, c.req.query('username') ?? '');
   if (!db || !me) return c.json({ records: [], messages: [] });
   await flushQueuedForUser(c.env, db, me);
+  const meAliases = (await resolveCanonicalUser(db, me.id))?.allIds ?? [String(me.id)];
+  const recipIn = aliasIn('recipient_id', meAliases);
   let rows: any[] = [];
   try {
     const res = await db.prepare(
-      `SELECT * FROM messages WHERE recipient_id = ? ORDER BY created_at ASC, id ASC LIMIT 200`,
-    ).bind(String(me.id)).all<any>();
+      `SELECT * FROM messages WHERE ${recipIn.sql} OR LOWER(recipient_username) = LOWER(?) ORDER BY created_at ASC, id ASC LIMIT 200`,
+    ).bind(...recipIn.args, String(me.username ?? '')).all<any>();
     rows = (res as any).results ?? [];
   } catch { rows = []; }
   return c.json({ records: rows.map(messageView), messages: rows.map(messageView) });
@@ -1566,6 +2096,9 @@ app.post('/calls/signal', jwtAuthMiddleware, async (c) => {
   const toKey = body?.to ?? body?.callee ?? body?.recipient_username;
   const peer = toKey != null ? await findUserByIdentifier(db, toKey) : null;
   if (!peer) return c.json({ error: 'Callee not found' }, 404);
+  if (me && (await isBlockedBetween(db, String(me.id), String(peer.id)))) {
+    return c.json({ error: 'You cannot call this user' }, 403);
+  }
   const now = Date.now();
   const roomId = String(body?.room_id ?? body?.roomId ?? `${me?.username ?? 'caller'}-${peer.username}`);
   const payload: Record<string, unknown> = {
@@ -1625,9 +2158,15 @@ app.get('/ws', jwtAuthMiddleware, async (c) => {
     return c.json({ error: 'Expected WebSocket upgrade' }, 426);
   }
   const db = c.env.GITCHAT_D1 as D1Database | undefined;
-  const me = await resolveCaller(db, c);
-  const userId = me ? String(me.id) : String(getJwtUser(c)?.sub ?? 'unknown');
-  const login = me?.username ?? String(getJwtUser(c)?.sub ?? '');
+  // Connect UserHub under the canonical users.id (never the raw JWT sub /
+  // github_id alias) so POST /messages pushes land on this socket.
+  const jwtUser = getJwtUser(c);
+  const caller = await resolveCaller(db, c);
+  const me = caller
+    ?? await ensureUserRow(db, { githubId: jwtUser?.github_id, username: String(jwtUser?.sub ?? '') });
+  const canonical = me ? await resolveCanonicalUser(db, me.id) : null;
+  const userId = canonical?.id ?? (me ? String(me.id) : String(jwtUser?.sub ?? 'unknown'));
+  const login = canonical?.username ?? me?.username ?? String(jwtUser?.sub ?? '');
   if (db && me) {
     await ensureRealtimeSchema(db);
     await touchLastSeen(db, userId);

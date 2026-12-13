@@ -138,7 +138,7 @@ void main() {
     await tester.pump();
     expect(find.byIcon(Icons.mic_off), findsWidgets);
 
-    await tester.tap(find.text('Add person'));
+    await tester.tap(find.text('Invite'));
     await tester.pumpAndSettle();
     expect(find.text('Add person'), findsWidgets);
     expect(find.text('@bob'), findsOneWidget);

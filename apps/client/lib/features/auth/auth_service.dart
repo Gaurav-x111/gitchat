@@ -28,6 +28,28 @@ class AuthResult {
   final String token;
 }
 
+/// Constant-time string equality (no early exit on mismatch).
+bool constantTimeEquals(String a, String b) {
+  final ab = a.codeUnits;
+  final bb = b.codeUnits;
+  var diff = ab.length ^ bb.length;
+  final len = ab.length > bb.length ? ab.length : bb.length;
+  for (var i = 0; i < len; i++) {
+    diff |= (i < ab.length ? ab[i] : 0) ^ (i < bb.length ? bb[i] : 0);
+  }
+  return diff == 0;
+}
+
+/// Verify the OAuth callback `state` against the locally generated nonce,
+/// handling the Linux `<port>::<nonce>` composite form.
+bool verifyOAuthState(String? returnedState, String expectedNonce) {
+  if (returnedState == null || returnedState.isEmpty) return false;
+  final effective = returnedState.contains('::')
+      ? returnedState.split('::').last
+      : returnedState;
+  return constantTimeEquals(effective, expectedNonce);
+}
+
 /// GitHub OAuth + token exchange.
 ///
 /// On Linux the embedded WebKitGTK webview is deliberately bypassed: its
@@ -111,11 +133,8 @@ static Future<void> clearDanglingCalls() async {
     // The Linux desktop client sends state = "<port>::<csrf_nonce>". GitHub
     // echoes it back verbatim. Validate the CSRF nonce (the part after "::")
     // against the locally generated nonce; for non-Linux flows state is the
-    // nonce itself.
-    final effectiveState = returnedState != null && returnedState.contains('::')
-        ? returnedState.split('::').last
-        : returnedState;
-    if (effectiveState != state) {
+    // nonce itself. Compared in constant time (login-CSRF guard).
+    if (!verifyOAuthState(returnedState, state)) {
       throw const OAuthUnavailable(
         'GitHub sign-in rejected: invalid OAuth state (possible CSRF).',
       );

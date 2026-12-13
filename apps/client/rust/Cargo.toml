@@ -34,3 +34,9 @@ getrandom = "0.2"
 tempfile = "3"
 
 [dev-dependencies]
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"

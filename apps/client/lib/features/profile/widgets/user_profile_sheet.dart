@@ -1,13 +1,14 @@
 // apps/client/lib/features/profile/widgets/user_profile_sheet.dart
 import 'dart:async';
 
-import 'package:dio/dio.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/theme/app_spacing.dart';
+import '../../../core/utils/chat_links.dart';
 import '../../../core/widgets/guarded_nav_button.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/github_avatar.dart';
@@ -53,6 +54,101 @@ void showUserProfile(BuildContext context, WidgetRef ref, String username) {
       ),
     ),
   );
+}
+
+
+/// Block [username] (server-enforced both directions: messages, feed,
+/// calls, and pushes are filtered). Confirms first; best-effort offline.
+Future<void> blockUserByName(
+    BuildContext context, WidgetRef ref, String username) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: Text('Block @$username?'),
+      content: const Text(
+        'They can no longer message or call you, and their posts are '
+        'hidden from your feed.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(dialogContext).pop(false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(dialogContext).pop(true),
+          child: const Text('Block'),
+        ),
+      ],
+    ),
+  );
+  if (confirmed != true || !context.mounted) return;
+  try {
+    await ref.read(dioClientProvider).post<dynamic>(
+      '/users/${Uri.encodeComponent(username)}/block',
+    );
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Blocked @$username')),
+      );
+    }
+  } catch (_) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not block this user.')),
+      );
+    }
+  }
+}
+
+/// Report [username] with a short reason sent to POST /reports.
+Future<void> reportUserByName(
+    BuildContext context, WidgetRef ref, String username) async {
+  final controller = TextEditingController();
+  final reason = await showDialog<String>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: Text('Report @$username'),
+      content: TextField(
+        controller: controller,
+        autofocus: true,
+        maxLength: 500,
+        decoration: const InputDecoration(
+          hintText: 'Spam, harassment, impersonation…',
+        ),
+        onSubmitted: (v) => Navigator.of(dialogContext).pop(v.trim()),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(dialogContext).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () =>
+              Navigator.of(dialogContext).pop(controller.text.trim()),
+          child: const Text('Send report'),
+        ),
+      ],
+    ),
+  );
+  controller.dispose();
+  if (reason == null || reason.isEmpty || !context.mounted) return;
+  try {
+    await ref.read(dioClientProvider).post<dynamic>('/reports', data: {
+      'target': username,
+      'reason': reason,
+    });
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Report sent. Thank you.')),
+      );
+    }
+  } catch (_) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not send report.')),
+      );
+    }
+  }
 }
 
 class UserProfileSheet extends ConsumerWidget {
@@ -153,9 +249,10 @@ class UserProfileSheet extends ConsumerWidget {
                   ),
                   if (data.bio != null && data.bio!.isNotEmpty) ...[
                     const SizedBox(height: AppSpacing.md),
-                    Text(
-                      data.bio!,
-                      style: TextStyle(color: colors.textPrimary, fontSize: 13),
+                    _LinkifiedBio(
+                      bio: data.bio!,
+                      color: colors.textPrimary,
+                      linkColor: colors.accentBlue,
                     ),
                   ],
                   if (data.company != null ||
@@ -171,7 +268,12 @@ class UserProfileSheet extends ConsumerWidget {
                           if (data.location != null)
                             _Meta(icon: Icons.location_on_outlined, text: data.location!),
                           if (data.blog != null)
-                            _Meta(icon: Icons.link, text: data.blog!),
+                            _Meta(
+                              icon: Icons.link,
+                              text: data.blog!,
+                              url: data.blog,
+                              colors: colors,
+                            ),
                         ],
                       ),
                     ),
@@ -289,6 +391,16 @@ class UserProfileSheet extends ConsumerWidget {
                 path: '/messages/dm/${Uri.encodeComponent(username)}',
                 onNavigate: onNavigate,
               ),
+              OutlinedButton.icon(
+                onPressed: () => unawaited(blockUserByName(context, ref, username)),
+                icon: const Icon(Icons.block, size: 16),
+                label: const Text('Block'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => unawaited(reportUserByName(context, ref, username)),
+                icon: const Icon(Icons.flag_outlined, size: 16),
+                label: const Text('Report'),
+              ),
               if (canCall) ...[
                 OutlinedButton.icon(
                   onPressed: () => onPush(
@@ -352,15 +464,11 @@ class _UserListSheet extends ConsumerWidget {
 
   Future<List<String>> _load(WidgetRef ref) async {
     try {
-      final token = ref.read(githubAccessTokenProvider);
-      final response = await Dio().get<dynamic>(
-        'https://api.github.com/users/${Uri.encodeComponent(username)}/'
+      // Pooled singleton GitHub client (token attached per request by its
+      // interceptor) instead of a throwaway Dio per sheet open.
+      final response = await ref.read(githubApiDioProvider).get<dynamic>(
+        '/users/${Uri.encodeComponent(username)}/'
         '${isFollowers ? 'followers' : 'following'}?per_page=100',
-        options: Options(headers: {
-          'User-Agent': 'GitChat',
-          if (token != null && token.isNotEmpty)
-            'Authorization': 'Bearer $token',
-        }),
       );
       final data = response.data;
       if (data is! List) return const <String>[];
@@ -409,24 +517,122 @@ class _UserListSheet extends ConsumerWidget {
       );
 }
 
+/// Normalize a user-entered website/portfolio value to an absolute
+/// http(s) URL: bare domains (`karkikaruna1.com.np`) gain `https://`,
+/// already-absolute URLs pass through, anything else yields null.
+String? normalizeExternalUrl(String? raw) {
+  final trimmed = raw?.trim() ?? '';
+  if (trimmed.isEmpty || trimmed.contains(' ')) return null;
+  final withScheme = (trimmed.startsWith('http://') ||
+          trimmed.startsWith('https://'))
+      ? trimmed
+      : 'https://$trimmed';
+  final uri = Uri.tryParse(withScheme);
+  if (uri == null || uri.host.isEmpty) return null;
+  if (uri.scheme != 'http' && uri.scheme != 'https') return null;
+  return withScheme;
+}
+
+void _launchExternal(String? rawUrl) {
+  final normalized = normalizeExternalUrl(rawUrl);
+  if (normalized == null) return;
+  final uri = Uri.tryParse(normalized);
+  if (uri != null) {
+    unawaited(launchUrl(uri, mode: LaunchMode.externalApplication));
+  }
+}
+
+/// Bio text with tappable http(s) links (primary color + underline).
+class _LinkifiedBio extends StatelessWidget {
+  const _LinkifiedBio({
+    required this.bio,
+    required this.color,
+    required this.linkColor,
+  });
+
+  final String bio;
+  final Color color;
+  final Color linkColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final urls = findChatUrls(bio);
+    if (urls.isEmpty) {
+      return Text(bio, style: TextStyle(color: color, fontSize: 13));
+    }
+    final spans = <InlineSpan>[];
+    var start = 0;
+    for (final u in urls) {
+      if (u.start > start) {
+        spans.add(TextSpan(text: bio.substring(start, u.start)));
+      }
+      final urlText = bio.substring(u.start, u.end);
+      spans.add(TextSpan(
+        text: urlText,
+        style: TextStyle(
+          color: linkColor,
+          decoration: TextDecoration.underline,
+        ),
+        recognizer: TapGestureRecognizer()
+          ..onTap = () => _launchExternal(urlText),
+      ));
+      start = u.end;
+    }
+    if (start < bio.length) spans.add(TextSpan(text: bio.substring(start)));
+    return Text.rich(TextSpan(
+      style: TextStyle(color: color, fontSize: 13, height: 1.45),
+      children: spans,
+    ));
+  }
+}
+
 class _Meta extends StatelessWidget {
-  const _Meta({required this.icon, required this.text});
+  const _Meta({required this.icon, required this.text, this.url, this.colors});
 
   final IconData icon;
   final String text;
+  final String? url;
+  final AppColors? colors;
 
   @override
-  Widget build(BuildContext context) => Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 13, color: AppColors.dark.textSecondary),
-          const SizedBox(width: 4),
-          Text(
+  Widget build(BuildContext context) {
+    final linkColor = colors?.accentBlue;
+    final child = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(icon,
+            size: 13,
+            color: url != null
+                ? (linkColor ?? AppColors.dark.textSecondary)
+                : AppColors.dark.textSecondary),
+        const SizedBox(width: 4),
+        Flexible(
+          child: Text(
             text,
-            style: TextStyle(fontSize: 12, color: AppColors.dark.textSecondary),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 12,
+              color: url != null
+                  ? (linkColor ?? AppColors.dark.textSecondary)
+                  : AppColors.dark.textSecondary,
+              decoration:
+                  url != null ? TextDecoration.underline : TextDecoration.none,
+            ),
           ),
-        ],
-      );
+        ),
+      ],
+    );
+    if (url == null) return child;
+    return Semantics(
+      button: true,
+      label: 'Open $text',
+      child: InkWell(
+        onTap: () => _launchExternal(url),
+        child: child,
+      ),
+    );
+  }
 }
 
 class _CountButton extends StatelessWidget {

@@ -1,9 +1,13 @@
 package com.example.gitchat
 
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.os.Build
+import android.os.Debug
 import android.provider.Settings
+import android.view.WindowManager
+import java.io.File
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -47,6 +51,33 @@ class MainActivity : FlutterActivity() {
                     } catch (e: Exception) {
                         result.error("OPEN_BY_DEFAULT_FAILED", e.message, null)
                     }
+                } else if (call.method == "setSecureFlag") {
+                    // FLAG_SECURE: block screenshots/screen recording and
+                    // hide content in the recents/app-switcher snapshot.
+                    try {
+                        val enable = call.argument<Boolean>("enabled") ?: false
+                        if (enable) {
+                            window.setFlags(
+                                WindowManager.LayoutParams.FLAG_SECURE,
+                                WindowManager.LayoutParams.FLAG_SECURE,
+                            )
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                        }
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("SECURE_FLAG_FAILED", e.message, null)
+                    }
+                } else {
+                    result.notImplemented()
+                }
+            }
+
+        // Runtime integrity: native tamper signals for the Dart guard.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "gitchat/security")
+            .setMethodCallHandler { call, result ->
+                if (call.method == "checkIntegrity") {
+                    result.success(integrityReport())
                 } else {
                     result.notImplemented()
                 }
@@ -71,5 +102,43 @@ class MainActivity : FlutterActivity() {
         setIntent(intent)
         val link = intent.data?.toString() ?: return
         eventSink?.success(link)
+    }
+
+    private fun integrityReport(): Map<String, Boolean> {
+        val debuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val fingerprint = Build.FINGERPRINT.lowercase()
+        val model = Build.MODEL.lowercase()
+        val manufacturer = Build.MANUFACTURER.lowercase()
+        val tags = Build.TAGS.lowercase()
+        val emulator = fingerprint.contains("emulator") ||
+            fingerprint.contains("sdk_gphone") ||
+            model.contains("emulator") ||
+            model.contains("android sdk") ||
+            manufacturer.contains("genymotion") ||
+            tags.contains("test-keys") && fingerprint.contains("generic")
+        val rootPaths = listOf(
+            "/system/app/Superuser.apk", "/system/xbin/su", "/system/bin/su",
+            "/sbin/su", "/data/local/xbin/su", "/data/local/bin/su",
+            "/system/sd/xbin/su", "/system/bin/failsafe/su", "/data/local/su",
+            "/su/bin/su", "/apex/com.android.runtime/bin/su",
+        )
+        val rooted = tags.contains("test-keys") || rootPaths.any { File(it).exists() }
+        var hooking = false
+        try {
+            val maps = File("/proc/self/maps").readLines()
+            hooking = maps.any {
+                val l = it.lowercase()
+                l.contains("frida") || l.contains("xposed") || l.contains("substrate")
+            }
+        } catch (_: Exception) {
+            // /proc unreadable: no hooking signal.
+        }
+        return mapOf(
+            "debuggerAttached" to (Debug.isDebuggerConnected() || Debug.waitingForDebugger()),
+            "debuggable" to debuggable,
+            "emulatorSuspected" to emulator,
+            "rootSuspected" to rooted,
+            "hookingSuspected" to hooking,
+        )
     }
 }

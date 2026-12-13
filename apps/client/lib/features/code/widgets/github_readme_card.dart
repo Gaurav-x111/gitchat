@@ -269,7 +269,7 @@ class _ReadmeBadgeImageState extends State<ReadmeBadgeImage> {
           : Image.network(
               widget.url,
               height: readmeBadgeHeight,
-              fit: BoxFit.contain,
+                    fit: BoxFit.contain,
               errorBuilder: (_, __, ___) => _pillChip(),
             );
     } else {
@@ -623,6 +623,80 @@ String resolveRepoMediaUrl(
       : 'https://github.com/$owner/$repo/blob/$ref/$joined';
 }
 
+/// Percent-encodes unescaped spaces inside Markdown link/image
+/// destinations: `[text](https://example.com/in/karuna karki)` becomes
+/// `[text](https://example.com/in/karuna%20karki)` so the destination
+/// parses as one URL instead of leaking raw `[` / `](...)` text.
+/// A trailing `"title"` part keeps its separating space.
+String encodeMarkdownDestSpaces(String source) {
+  final out = StringBuffer();
+  var i = 0;
+  while (i < source.length) {
+    final open = source.indexOf('](', i);
+    if (open < 0) {
+      out.write(source.substring(i));
+      break;
+    }
+    final close = source.indexOf(')', open + 2);
+    if (close < 0) {
+      out.write(source.substring(i));
+      break;
+    }
+    out.write(source.substring(i, open + 2));
+    var dest = source.substring(open + 2, close);
+    final titleMatch = RegExp(r'^(.*\S)\s+"[^"]*"\s*$').firstMatch(dest);
+    if (titleMatch != null) {
+      final titleStart = dest.lastIndexOf('"');
+      final title = dest.substring(dest.lastIndexOf(' ', titleStart));
+      // Encoded dest + the original separator/title tail unchanged.
+      final destOnly = titleMatch.group(1)!;
+      final tail =
+          dest.substring(destOnly.length);
+      dest = '${destOnly.replaceAll(' ', '%20')}$tail';
+      // title variable retained for clarity; tail already carries it.
+      assert(title.isNotEmpty);
+    } else {
+      dest = dest.trim().replaceAll(' ', '%20').replaceAll('\t', '%20');
+    }
+    out.write(dest);
+    out.write(')');
+    i = close + 1;
+  }
+  return out.toString();
+}
+
+/// Social/icon image URLs (simple-icons, devicon `/icons/…`, icons8,
+/// brand-named files): these are inline glyphs, never block images.
+bool isInlineIconImageUrl(String value) {
+  final uri = Uri.tryParse(value.trim());
+  if (uri == null) return false;
+  final haystack = '${uri.host}${uri.path}'.toLowerCase();
+  if (haystack.contains('/icons/') || haystack.contains('icon')) return true;
+  const brands = <String>[
+    'linkedin', 'github', 'gitlab', 'twitter', 'instagram', 'facebook',
+    'youtube', 'gmail', 'stackoverflow', 'icons8', 'simple-icons',
+    'devicon', 'whatsapp', 'telegram', 'discord', 'twitch',
+  ];
+  return brands.any(haystack.contains);
+}
+
+/// Resolve a README link href for tapping: absolute URLs pass through,
+/// relative paths resolve against the repo blob URL so taps always open
+/// something instead of being dropped as "unsafe".
+String resolveReadmeLinkHref(
+  String href, {
+  String? owner,
+  String? repo,
+  String branch = 'main',
+}) {
+  final trimmed = href.trim();
+  if (trimmed.isEmpty) return trimmed;
+  final uri = Uri.tryParse(trimmed);
+  if (uri != null && uri.hasScheme) return trimmed;
+  return resolveRepoMediaUrl(trimmed,
+      owner: owner, repo: repo, branch: branch, media: false);
+}
+
 String sanitizeReadmeMarkdown(
   String source, {
   String? owner,
@@ -704,6 +778,25 @@ String sanitizeReadmeMarkdown(
       return isVideoUrl(url) ? '![$readmeVideoAltMarker]($url)' : match.group(0)!;
     },
   );
+  // Encode spaces inside destinations first (e.g.
+  // `[in](https://linkedin.com/in/karuna karki)`), otherwise the rewrite
+  // below leaks raw `[in](...` text that never launches the browser.
+  text = encodeMarkdownDestSpaces(text);
+  // Nested badge links `[![alt](img)](href)`: resolve both URLs and park
+  // them behind placeholders so the generic pass below (whose label
+  // pattern stops at the first `]`) cannot corrupt them.
+  final nestedBadges = <String>[];
+  text = text.replaceAllMapped(
+    RegExp(r'\[!\[([^\]]*)\]\(\s*([^\s)]+)(?:\s+"[^"]*")?\s*\)\]\(\s*([^\s)]+)(?:\s+"[^"]*")?\s*\)'),
+    (match) {
+      final img = resolveMedia(match.group(2));
+      final link = resolveLink(match.group(3));
+      if (img == null || link == null) return match.group(0)!;
+      if (isVideoUrl(link)) return '![$readmeVideoAltMarker]($link)';
+      nestedBadges.add('[![${match.group(1) ?? ''}]($img)]($link)');
+      return '@@GITCHAT_BADGE_${nestedBadges.length - 1}@@';
+    },
+  );
   // Markdown images/links with relative or blob URLs resolve against the
   // repo; markdown *links* to videos become inline players. Images are
   // distinguished by the leading '!'.
@@ -726,6 +819,9 @@ String sanitizeReadmeMarkdown(
       return '[$label]($resolved)';
     },
   );
+  for (var i = 0; i < nestedBadges.length; i++) {
+    text = text.replaceAll('@@GITCHAT_BADGE_$i@@', nestedBadges[i]);
+  }
   // Dedent (outside fenced blocks) markdown link/image/heading lines so
   // HTML-wrapped profile READMEs never render as monospace code boxes.
   final lines = text.split('\n');
@@ -882,6 +978,7 @@ class GitHubReadmeCard extends ConsumerWidget {
                   child: Image.network(
                     url,
                     fit: BoxFit.contain,
+                    cacheWidth: 800,
                     gaplessPlayback: true,
                     loadingBuilder: (context, child, progress) =>
                         progress == null
@@ -903,6 +1000,33 @@ class GitHubReadmeCard extends ConsumerWidget {
                   url: url,
                   alt: config.alt,
                   placeholderColor: colors.textSecondary,
+                );
+              }
+              // Social/icon glyphs (LinkedIn 'in', GitHub, …): render at
+              // icon size (max 32dp tall) — never stretched to full width.
+              if (isInlineIconImageUrl(url)) {
+                return Align(
+                  alignment: Alignment.centerLeft,
+                  child: SizedBox(
+                    height: 32,
+                    child: _isSvgUrl(Uri.parse(url))
+                        ? SvgPicture.network(
+                            url,
+                            height: 32,
+                            fit: BoxFit.contain,
+                            placeholderBuilder: (_) =>
+                                Text(config.alt ?? '•'),
+                          )
+                        : Image.network(
+                            url,
+                            height: 32,
+                            fit: BoxFit.contain,
+                            cacheWidth: 128,
+                            gaplessPlayback: true,
+                            errorBuilder: (_, __, ___) =>
+                                Text(config.alt ?? '•'),
+                          ),
+                  ),
                 );
               }
               // Standalone Markdown images: capped block images.
@@ -931,9 +1055,18 @@ class GitHubReadmeCard extends ConsumerWidget {
               );
             },
             onTapLink: (text, href, title) {
-              if (href == null || !_isSafeUrl(href)) return;
-              // github.com links open inside GitChat; others externally.
-              unawaited(openChatUrl(context, href));
+              if (href == null) return;
+              // Relative hrefs resolve against the repo blob URL instead
+              // of being dropped; github.com opens inside GitChat,
+              // everything else externally (launchUrl in openChatUrl).
+              final resolved = resolveReadmeLinkHref(
+                href,
+                owner: owner,
+                repo: repo,
+                branch: effectiveBranch,
+              );
+              if (!_isSafeUrl(resolved)) return;
+              unawaited(openChatUrl(context, resolved));
             },
           ),
         ),

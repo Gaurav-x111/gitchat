@@ -10,12 +10,27 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/api/dio_client.dart';
 import '../../core/config/app_config.dart';
+import '../../core/network/doh_resolver.dart';
+import '../../core/security/runtime_integrity_service.dart' show applySecureFlag;
+import '../../core/security/secure_session_store.dart';
+
 import '../../core/notifications/push_notification_service.dart'
     show kFcmTokenPrefsKey;
 import 'message_providers.dart' show chatRepositoryProvider;
 import '../../core/utils/github_avatar_url.dart';
 import '../auth/auth_service.dart';
 import '../auth/models/user.dart';
+
+export '../../core/security/secure_session_store.dart'
+    show SecureSessionStore;
+
+/// Hardware-backed (Android Keystore) session-token store. Overridden
+/// in main() with a preloaded+migrated instance.
+final secureSessionStoreProvider = Provider<SecureSessionStore>((ref) {
+  final store = SecureSessionStore();
+  unawaited(store.load());
+  return store;
+});
 
 // ── App configuration ──────────────────────────────────────────────────
 
@@ -37,6 +52,12 @@ final dioClientProvider = Provider<DioClient>((ref) {
   // has not (yet) pushed in-memory credentials into the client. This is
   // what guarantees Explore mutations always carry the Bearer JWT.
   String? persisted(String key) {
+    // Secrets resolve from the Keystore-backed store first; plaintext
+    // SharedPreferences is only a pre-migration fallback.
+    try {
+      final secure = ref.read(secureSessionStoreProvider).cached(key);
+      if (secure != null && secure.isNotEmpty) return secure;
+    } on Object catch (_) {}
     try {
       final prefs = ref.read(sharedPreferencesProvider);
       // Presence of a stored access_token is sufficient: gating on
@@ -61,10 +82,22 @@ final dioClientProvider = Provider<DioClient>((ref) {
     // SharedPreferences not ready (tests): default URL still applies.
   }
 
+  // Shared singleton DoH resolver with SharedPreferences persistence:
+  // resolved edge IPs survive restarts (10-minute TTL), so cold starts
+  // skip DNS entirely on networks where a previous resolution succeeded.
+  DohResolver? dohResolver;
+  try {
+    dohResolver = createDefaultDohResolver()
+      ..attachPersistence(ref.read(sharedPreferencesProvider));
+  } on Object catch (_) {
+    dohResolver = null; // Tests without prefs: in-memory singleton only.
+  }
+
   return DioClient(
     baseUrl: AppConfig.apiBaseUrl,
     tokenResolver: () => persisted('access_token'),
     usernameResolver: () => persisted('username'),
+    dohResolver: dohResolver,
   );
 });
 
@@ -74,8 +107,12 @@ final dioClientProvider = Provider<DioClient>((ref) {
 /// public rate limit from 60/hr to 5,000/hr.
 final githubAccessTokenProvider = Provider<String?>((ref) {
   final prefs = ref.watch(sharedPreferencesProvider);
+  // Keystore-backed copy wins; plaintext prefs is the legacy fallback.
+  final store = ref.watch(secureSessionStoreProvider);
   // Hydrated OAuth token (from GET /auth/me) wins; manual PAT is fallback.
   for (final key in const <String>['github_access_token', 'github_backup_token']) {
+    final secure = store.cached(key)?.trim();
+    if (secure != null && secure.isNotEmpty) return secure;
     final value = prefs.getString(key)?.trim();
     if (value != null && value.isNotEmpty) return value;
   }
@@ -111,6 +148,11 @@ final githubApiDioProvider = Provider<Dio>((ref) {
             'github_access_token',
             'github_backup_token',
           ]) {
+            final secure = ref.read(secureSessionStoreProvider).cached(key)?.trim();
+            if (secure != null && secure.isNotEmpty) {
+              token = secure;
+              break;
+            }
             final value = prefs.getString(key)?.trim();
             if (value != null && value.isNotEmpty) {
               token = value;
@@ -186,8 +228,10 @@ class AuthState {
 }
 
 class AuthNotifier extends StateNotifier<AuthState> {
-  AuthNotifier(this._authService, this._prefs, this._client)
-      : super(const AuthState(status: AuthStatus.loading)) {
+  AuthNotifier(this._authService, this._prefs, this._client,
+      {SecureSessionStore? secureStore})
+      : _secureStore = secureStore ?? SecureSessionStore(),
+        super(const AuthState(status: AuthStatus.loading)) {
     // Single wiring point: any 401 from gitchat-server expires the local
     // session (see DioClient.onUnauthorized) instead of raw error walls.
     _client.onUnauthorized = () => unawaited(expireSession());
@@ -228,6 +272,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
   final AuthService _authService;
   final SharedPreferences _prefs;
   final DioClient _client;
+  final SecureSessionStore _secureStore;
 
   static const _tokenKey = 'access_token';
   static const _usernameKey = 'username';
@@ -239,7 +284,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
   static const _mlkemKey = 'mlkem768_public_key_b64';
 
   void _restore() {
-    final token = _prefs.getString(_tokenKey);
+    final token = _secureStore.cached(_tokenKey) ?? _prefs.getString(_tokenKey);
     final username = _prefs.getString(_usernameKey);
     final kind = _prefs.getString(_kindKey);
 
@@ -277,6 +322,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
       final token =
           (response.data?['github_access_token'] as String?)?.trim();
       if (token != null && token.isNotEmpty) {
+        await _secureStore.set('github_access_token', token);
         await _prefs.setString('github_access_token', token);
       }
       // Hydrate our own Chat Status (separate from GitHub profile status).
@@ -340,6 +386,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
   }
 
   Future<void> _persist(User user, String token, String kind) async {
+    await _secureStore.set(_tokenKey, token);
     await _prefs.setString(_tokenKey, token);
     await _prefs.setString(_usernameKey, user.username);
     await _prefs.setString(_avatarKey, user.avatarUrl);
@@ -365,6 +412,9 @@ class AuthNotifier extends StateNotifier<AuthState> {
     } catch (_) {
       // Best-effort: sign-out must never fail on push cleanup.
     }
+    await _secureStore.delete(_tokenKey);
+    await _secureStore.delete('github_access_token');
+    await _secureStore.delete('github_backup_token');
     for (final key in <String>[
       _tokenKey,
       _usernameKey,
@@ -393,6 +443,7 @@ final authNotifierProvider =
     ref.watch(authServiceProvider),
     ref.watch(sharedPreferencesProvider),
     client,
+    secureStore: ref.watch(secureSessionStoreProvider),
   );
 });
 
@@ -412,21 +463,33 @@ class SettingsState {
     this.isDarkMode = true,
     this.autoConnectP2P = true,
     this.backupProvider,
+    this.blockScreenshots = false,
+    this.hideMessagePreview = false,
   });
 
   final bool isDarkMode;
   final bool autoConnectP2P;
   final String? backupProvider;
 
+  /// FLAG_SECURE app-wide (blocks screenshots/recording + recents cover).
+  final bool blockScreenshots;
+
+  /// Notifications show 'New encrypted message' instead of sender text.
+  final bool hideMessagePreview;
+
   SettingsState copyWith({
     bool? isDarkMode,
     bool? autoConnectP2P,
     String? backupProvider,
+    bool? blockScreenshots,
+    bool? hideMessagePreview,
   }) =>
       SettingsState(
         isDarkMode: isDarkMode ?? this.isDarkMode,
         autoConnectP2P: autoConnectP2P ?? this.autoConnectP2P,
         backupProvider: backupProvider ?? this.backupProvider,
+        blockScreenshots: blockScreenshots ?? this.blockScreenshots,
+        hideMessagePreview: hideMessagePreview ?? this.hideMessagePreview,
       );
 }
 
@@ -436,6 +499,8 @@ class SettingsNotifier extends StateNotifier<SettingsState> {
       isDarkMode: _prefs.getBool('is_dark_mode') ?? true,
       autoConnectP2P: _prefs.getBool('auto_connect_p2p') ?? true,
       backupProvider: _prefs.getString('backup_provider'),
+      blockScreenshots: _prefs.getBool('block_screenshots') ?? false,
+      hideMessagePreview: _prefs.getBool('hide_message_preview') ?? false,
     );
   }
 
@@ -449,6 +514,17 @@ class SettingsNotifier extends StateNotifier<SettingsState> {
   Future<void> setAutoConnectP2P(bool value) async {
     await _prefs.setBool('auto_connect_p2p', value);
     state = state.copyWith(autoConnectP2P: value);
+  }
+
+  Future<void> setBlockScreenshots(bool value) async {
+    await _prefs.setBool('block_screenshots', value);
+    state = state.copyWith(blockScreenshots: value);
+    await applySecureFlag(value);
+  }
+
+  Future<void> setHideMessagePreview(bool value) async {
+    await _prefs.setBool('hide_message_preview', value);
+    state = state.copyWith(hideMessagePreview: value);
   }
 
   Future<void> setBackupProvider(String? provider) async {
@@ -602,9 +678,16 @@ class ExplorePost {
                         title: json['link_url'] as String,
                       )
                     : null,
-        likesCount: _asInt(json['likes_count'] ?? json['like_count']),
-        commentsCount: _asInt(json['comments_count'] ?? json['comment_count']),
-        isLiked: (json['is_liked'] ?? json['liked_by_me'] ?? json['liked']) == true,
+        likesCount: _asInt(
+            json['likes_count'] ?? json['like_count'] ?? json['likesCount']),
+        commentsCount: _asInt(json['comments_count'] ??
+            json['comment_count'] ??
+            json['commentsCount']),
+        isLiked: (json['is_liked'] ??
+            json['liked_by_me'] ??
+            json['likedByMe'] ??
+            json['liked']) ==
+            true,
         savedByMe: (json['saved_by_me'] ?? json['savedByMe']) == true,
         createdAt: _parseCreatedAt(
           json['created_at'] ?? json['createdAt'] ?? json['createdAt'],
@@ -676,6 +759,9 @@ class PostComment {
     required this.authorUsername,
     required this.content,
     required this.createdAt,
+    this.mediaUrl,
+    this.mediaType,
+    this.mediaName,
   });
 
   final String id;
@@ -684,16 +770,51 @@ class PostComment {
   final String content;
   final DateTime createdAt;
 
-  factory PostComment.fromJson(Map<String, dynamic> json) => PostComment(
-        id: json['id'] as String? ?? '',
-        postId: json['post_id'] as String? ?? '',
-        authorUsername: json['author_username'] as String? ??
-            json['authorUsername'] as String? ??
-            '',
-        content: json['content'] as String? ?? json['body'] as String? ?? '',
-        createdAt: ExplorePost._parseCreatedAt(
-            json['created_at'] ?? json['createdAt']),
-      );
+  /// Optional attachment: `/media/<id>` (server upload), an absolute
+  /// image/GIF URL, or a downloadable file URL. Null for plain comments.
+  final String? mediaUrl;
+
+  /// `'image' | 'gif' | 'file'` (legacy `'photo'` normalizes to image).
+  final String? mediaType;
+  final String? mediaName;
+
+  bool get hasImageMedia =>
+      mediaUrl != null &&
+      mediaUrl!.isNotEmpty &&
+      (mediaType == 'image' || mediaType == 'gif' || mediaType == 'photo');
+  bool get hasFileMedia =>
+      mediaUrl != null && mediaUrl!.isNotEmpty && !hasImageMedia;
+
+  factory PostComment.fromJson(Map<String, dynamic> json) {
+    final rawType = (json['media_type'] ?? json['mediaType']) as String?;
+    return PostComment(
+      id: json['id'] as String? ?? '',
+      postId: json['post_id'] as String? ?? '',
+      authorUsername: json['author_username'] as String? ??
+          json['authorUsername'] as String? ??
+          '',
+      content: json['content'] as String? ?? json['body'] as String? ?? '',
+      mediaUrl: (json['media_url'] ?? json['mediaUrl']) as String?,
+      mediaType: rawType == 'photo' ? 'image' : rawType,
+      mediaName: (json['media_name'] ?? json['mediaName']) as String?,
+      createdAt: ExplorePost._parseCreatedAt(
+          json['created_at'] ?? json['createdAt']),
+    );
+  }
+}
+
+/// Resolve a server-relative media path (`/media/<id>`) against the API
+/// base URL; absolute/data URLs pass through unchanged.
+String resolveServerMediaUrl(String url) {
+  final trimmed = url.trim();
+  if (trimmed.isEmpty ||
+      trimmed.startsWith('http://') ||
+      trimmed.startsWith('https://') ||
+      trimmed.startsWith('data:')) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('/')) return '${AppConfig.apiBaseUrl}$trimmed';
+  return '${AppConfig.apiBaseUrl}/$trimmed';
 }
 
 class ExploreFeedState {
@@ -807,9 +928,17 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
           .map((e) => ExplorePost.fromJson(e.cast<String, dynamic>()))
           .toList();
       final localPosts = _readLocalPosts();
-      final merged = refresh
-          ? _mergePosts([...localPosts, ...posts])
-          : _mergePosts([...localPosts, ...state.posts, ...posts]);
+      // Server rows win on overlap: counts/liked flags are authoritative
+      // in D1, so a stale cached snapshot must never shadow them (that
+      // merge order was resetting optimistic likes to 0 on reload).
+      // Local-only rows (outside the server window) keep their place
+      // after the server page instead of vanishing.
+      final serverIds = posts.map((p) => p.id).toSet();
+      final merged = _mergePosts([
+        ...posts,
+        ...state.posts.where((p) => !serverIds.contains(p.id)),
+        ...localPosts.where((p) => !serverIds.contains(p.id)),
+      ]);
       state = state.copyWith(
         posts: merged,
         isLoading: false,
@@ -917,6 +1046,9 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
               p,
         ],
       );
+      // Persist the confirmed count so instant cache-first render after
+      // a restart shows the server value, not the pre-like snapshot.
+      unawaited(_persistLocalPosts(state.posts));
     } on Object catch (e) {
       state = state.copyWith(
         posts: [
@@ -934,13 +1066,51 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
     }
   }
 
+  /// Upload an attachment (image/GIF/file, base64) to the Worker's
+  /// media store and return its `/media/<id>` path for a comment/post.
+  Future<String> uploadMedia({
+    required String dataBase64,
+    required String contentType,
+    String? fileName,
+  }) async {
+    final response = await _client.post<Map<String, dynamic>>(
+      '/media/upload',
+      data: {
+        'dataBase64': dataBase64,
+        'contentType': contentType,
+        if (fileName != null) 'fileName': fileName,
+      },
+    );
+    final url = response.data?['url'] as String?;
+    if (url == null || url.isEmpty) {
+      throw StateError('Server did not return a media URL.');
+    }
+    return url;
+  }
+
   /// Returns the server-created comment so callers can show it instantly
   /// (optimistic overlay) instead of waiting for the comments refetch.
-  Future<PostComment?> addComment(String postId, String content) async {
+  Future<PostComment?> addComment(
+    String postId,
+    String content, {
+    String? mediaUrl,
+    String? mediaType,
+    String? mediaName,
+  }) async {
     try {
       final response = await _client.post<Map<String, dynamic>>(
         '/explore/posts/$postId/comments',
-        data: {'author_username': _username, 'body': content},
+        data: {
+          'author_username': _username,
+          'body': content,
+          if (mediaUrl != null && mediaUrl.isNotEmpty) 'mediaUrl': mediaUrl,
+          if (mediaUrl != null && mediaUrl.isNotEmpty)
+            'media_url': mediaUrl,
+          if (mediaType != null) 'mediaType': mediaType,
+          if (mediaType != null) 'media_type': mediaType,
+          if (mediaName != null) 'mediaName': mediaName,
+          if (mediaName != null) 'media_name': mediaName,
+        },
       );
       final rawComment = response.data?['comment'];
       final created = rawComment is Map
@@ -958,6 +1128,7 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
               p,
         ],
       );
+      unawaited(_persistLocalPosts(state.posts));
       _ref.invalidate(postCommentsProvider(postId));
       return created;
     } on Object catch (e) {
@@ -1064,9 +1235,12 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
         for (final p in state.posts)
           p.id == postId
               ? p.copyWith(
-                  commentsCount: serverCount ?? (p.commentsCount - 1).clamp(0, 1 << 30))
+                  commentsCount: serverCount ??
+                      ((response.data?['commentsCount'] as num?)?.toInt() ??
+                          (p.commentsCount - 1).clamp(0, 1 << 30)))
               : p,
       ]);
+      unawaited(_persistLocalPosts(state.posts));
       _ref.invalidate(postCommentsProvider(postId));
     } on Object catch (e) {
       state = state.copyWith(error: describeApiError(e));
@@ -1861,12 +2035,21 @@ GithubProfile? _readProfileCache(SharedPreferences prefs, String username) {
   }
 }
 
+/// Cache-first profile: emits the persisted profile immediately (no
+/// spinner on repeat visits), then silently yields the fresh network
+/// profile. Errors surface only when nothing is cached.
 final githubProfileProvider =
-    FutureProvider.family<GithubProfile?, String>((ref, username) async {
-  if (username.isEmpty) return null;
+    StreamProvider.family<GithubProfile?, String>((ref, username) async* {
+  if (username.isEmpty) {
+    yield null;
+    return;
+  }
   final clean = username.startsWith('@') ? username.substring(1) : username;
   final prefs = ref.watch(sharedPreferencesProvider);
   final client = ref.watch(dioClientProvider);
+
+  final cached = _readProfileCache(prefs, clean);
+  if (cached != null) yield cached;
 
   // 1) Worker proxy with the caller's stored OAuth token (5,000 req/hr).
   //    A genuine upstream 404 means "no such user" -> null. Any other
@@ -1881,10 +2064,14 @@ final githubProfileProvider =
     if (user is Map) {
       final map = Map<String, dynamic>.from(user);
       unawaited(prefs.setString(_profileCacheKey(clean), jsonEncode(map)));
-      return GithubProfile.fromJson(map);
+      yield GithubProfile.fromJson(map);
+      return;
     }
   } on DioException catch (e) {
-    if (e.response?.statusCode == 404) return null;
+    if (e.response?.statusCode == 404) {
+      yield null;
+      return;
+    }
     workerError = e;
   } on Object catch (e) {
     workerError = e;
@@ -1903,18 +2090,19 @@ final githubProfileProvider =
   });
   if (raw.isNotEmpty) {
     unawaited(prefs.setString(_profileCacheKey(clean), jsonEncode(raw.first)));
-    return GithubProfile.fromJson(raw.first);
+    yield GithubProfile.fromJson(raw.first);
+    return;
   }
 
-  // 3) Last cached profile, else surface the error (sheet shows an error,
-  //    not a false "GitHub profile not found").
-  final cached = _readProfileCache(prefs, clean);
-  if (cached != null) return cached;
+  // 3) Cached profile already emitted above; only surface the error when
+  //    there is nothing to show (sheet shows an error, not a false
+  //    "GitHub profile not found").
+  if (cached != null) return;
   if (workerError != null) {
     throw StateError(
         'Could not load GitHub profile for @$clean: ${_githubErrorText(workerError)}');
   }
-  return null;
+  yield null;
 });
 
 final githubSocialAccountsProvider =

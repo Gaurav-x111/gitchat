@@ -82,6 +82,21 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     final repo = ref.read(chatRepositoryProvider).valueOrNull;
     if (repo == null) return;
     try {
+      // Refresh the peer's encryption key bundle on chat open so a peer
+      // who finished signing in (or rotated keys) is never stuck behind a
+      // stale cached record that made sends queue as 'sent · awaiting'.
+      evictPeerCache(widget.username);
+      ref.invalidate(peerProvider(widget.username));
+      unawaited(ref
+          .read(peerProvider(widget.username).future)
+          .then((_) {}, onError: (Object _) {}));
+      try {
+        await ref.read(dioClientProvider).get<dynamic>(
+          '/keys/${Uri.encodeComponent(widget.username)}',
+        );
+      } on Object catch (_) {
+        // peerProvider's /users fetch above is the fallback source.
+      }
       await repo.flushOutgoing(force: true);
       await repo.pollConversationDelta(widget.username);
     } on Object catch (_) {
@@ -575,6 +590,10 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                       child: Text('Disappearing messages')),
                   const PopupMenuItem(
                       value: 'theme', child: Text('Chat theme')),
+                  const PopupMenuItem(
+                      value: 'block', child: Text('Block user')),
+                  const PopupMenuItem(
+                      value: 'report', child: Text('Report user')),
                 ];
               },
             ),
@@ -607,6 +626,11 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
         await _showDisappearingSheet(prefs);
       case 'theme':
         await _showThemeSheet(prefs);
+      case 'block':
+        await blockUserByName(context, ref, widget.username);
+        if (mounted && context.canPop()) context.pop();
+      case 'report':
+        await reportUserByName(context, ref, widget.username);
     }
   }
 

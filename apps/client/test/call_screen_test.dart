@@ -28,7 +28,7 @@ void main() {
     expect(find.byType(AppBar), findsOneWidget);
     expect(find.text('Mute'), findsOneWidget);
     expect(find.text('Camera'), findsOneWidget);
-    expect(find.text('Add person'), findsOneWidget);
+    expect(find.text('Invite'), findsOneWidget);
     expect(find.text('End call'), findsOneWidget);
     expect(find.text('Call'), findsOneWidget);
   });
@@ -45,7 +45,7 @@ void main() {
 
     expect(find.text('Mute'), findsOneWidget);
     expect(find.text('Camera'), findsNothing);
-    expect(find.text('Add person'), findsOneWidget);
+    expect(find.text('Invite'), findsOneWidget);
     expect(find.text('End call'), findsOneWidget);
   });
 
@@ -66,7 +66,7 @@ void main() {
     await tester.tap(find.text('Camera'));
     await tester.pump(const Duration(milliseconds: 100));
 
-    await tester.tap(find.text('Add person'));
+    await tester.tap(find.text('Invite'));
     await tester.pumpAndSettle();
     // Dismiss the add-person sheet via its barrier.
     await tester.tapAt(const Offset(5, 5));

@@ -986,6 +986,7 @@ class _RepoMediaPreview extends StatelessWidget {
       child: Image.network(
         url,
         fit: BoxFit.contain,
+        cacheWidth: 800,
         errorBuilder: (context, error, stack) => Text(
           'Could not load media',
           style: TextStyle(color: Theme.of(context).colorScheme.error),

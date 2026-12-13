@@ -31,6 +31,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../api/dio_client.dart';
 import '../config/app_config.dart';
+import '../security/secure_session_store.dart';
 
 const String kMessagesChannelId = 'gitchat_messages';
 const String kMessagesChannelName = 'Messages';
@@ -158,10 +159,19 @@ Future<void> showHeadsUpMessageNotification(
   final senderLogin = data['senderLogin'] ?? '';
   final preview = data['preview'] ?? '';
   final messageId = data['messageId'] ?? '';
+  // Privacy: hide sender+text on the lock screen when enabled.
+  var hidePreview = false;
+  try {
+    hidePreview =
+        (await SharedPreferences.getInstance()).getBool('hide_message_preview') ??
+            false;
+  } catch (_) {}
   await plugin.show(
     id: pushNotificationId(messageId, senderLogin),
-    title: '@$senderLogin',
-    body: preview.isEmpty ? 'New message' : preview,
+    title: hidePreview ? 'GitChat' : '@$senderLogin',
+    body: hidePreview
+        ? 'New encrypted message'
+        : (preview.isEmpty ? 'New message' : preview),
     notificationDetails: NotificationDetails(
       android: AndroidNotificationDetails(
         kMessagesChannelId,
@@ -171,7 +181,10 @@ Future<void> showHeadsUpMessageNotification(
         priority: Priority.high,
         playSound: true,
         enableVibration: true,
-        styleInformation: preview.isEmpty
+        // Monochrome white-on-transparent small icon: a full-color icon
+        // renders as a solid grey circle ('O') in the status bar.
+        icon: '@drawable/ic_stat_gitchat',
+        styleInformation: (preview.isEmpty || hidePreview)
             ? null
             : BigTextStyleInformation(preview),
         actions: [
@@ -197,19 +210,39 @@ Future<void> showHeadsUpMessageNotification(
 /// Post a quick reply from a background isolate (no UI, no Rust core):
 /// reads the persisted session from SharedPreferences and POSTs a
 /// `plain-reply` message. Best-effort; failures are swallowed.
+///
+/// The default [DioClient] wires the DoH HTTP adapter (1.1.1.1 / 8.8.8.8
+/// fallback for *.workers.dev) whenever no explicit Dio is injected, so
+/// background replies bypass carrier-DNS blocks; the stored auth token
+/// rides along as the Bearer credential the Worker expects.
 Future<bool> postBackgroundQuickReply({
   required String text,
   required String senderLogin,
+  DioClient Function()? clientFactory,
+  String? authToken,
+  String? usernameOverride,
 }) async {
   try {
     final prefs = await SharedPreferences.getInstance();
-    final token = prefs.getString('access_token')?.trim();
-    final username = prefs.getString('username')?.trim() ?? '';
+    String? secureToken;
+    if (authToken == null) {
+      try {
+        final store = SecureSessionStore();
+        await store.load();
+        secureToken = store.cached('access_token');
+      } catch (_) {
+        secureToken = null;
+      }
+    }
+    final token = (authToken ?? secureToken ?? prefs.getString('access_token'))?.trim();
+    final username =
+        (usernameOverride ?? prefs.getString('username'))?.trim() ?? '';
     if (token == null || token.isEmpty || senderLogin.isEmpty) return false;
     // Fixed production base URL (legacy overrides are ignored/cleared
     // by dioClientProvider at startup).
     const baseUrl = AppConfig.apiBaseUrl;
-    final client = DioClient(baseUrl: baseUrl, token: token, username: username);
+    final client = clientFactory?.call() ??
+        DioClient(baseUrl: baseUrl, token: token, username: username);
     try {
       await client.post<dynamic>('/messages', data: {
         'recipient_username': senderLogin,
@@ -217,6 +250,8 @@ Future<bool> postBackgroundQuickReply({
         'ciphertext': text,
         'nonce': 'plain-reply',
         'preview': text,
+        'client_message_id':
+            'quick-reply-${DateTime.now().microsecondsSinceEpoch}',
       });
       return true;
     } finally {
@@ -227,26 +262,70 @@ Future<bool> postBackgroundQuickReply({
   }
 }
 
+/// Shared inline-action handling for foreground and background isolates:
+/// Reply posts the typed text, then cancels/updates the notification so
+/// Android's inline-reply spinner stops as soon as the request completes
+/// (success or failure). Mark-as-Read just cancels. Returns true when a
+/// reply was posted. Pure given the injected [postReply]/[cancel] seams.
+Future<bool> processNotificationResponse(
+  NotificationResponse response, {
+  required Future<bool> Function(String text, String senderLogin) postReply,
+  required Future<void> Function(int id) cancelNotification,
+}) async {
+  final payload = decodeNotificationPayload(response.payload);
+  final cancelId = response.id ??
+      (payload == null
+          ? 0
+          : pushNotificationId(payload.messageId, payload.senderLogin));
+  try {
+    if (response.actionId == kMarkReadActionId) {
+      await cancelNotification(cancelId);
+      return false;
+    }
+    if (response.actionId == kReplyActionId) {
+      final text = response.input?.trim();
+      if (text == null || text.isEmpty || payload == null) return false;
+      return await postReply(text, payload.senderLogin);
+    }
+    return false;
+  } catch (_) {
+    return false;
+  } finally {
+    // Stop the inline-reply spinner regardless of outcome.
+    if (response.actionId == kReplyActionId || response.actionId == kMarkReadActionId) {
+      try {
+        await cancelNotification(cancelId);
+      } catch (_) {}
+    }
+  }
+}
+
 /// Background notification-action handler (must be top-level): inline
 /// Reply posts without opening the app; Mark-as-Read just dismisses.
 @pragma('vm:entry-point')
 Future<void> backgroundNotificationResponseHandler(
     NotificationResponse response) async {
   try {
-    if (response.actionId == kMarkReadActionId) {
-      final plugin = FlutterLocalNotificationsPlugin();
-      await plugin.cancel(id: response.id ?? 0);
-      return;
-    }
-    if (response.actionId == kReplyActionId) {
-      final text = response.input?.trim();
-      final payload = decodeNotificationPayload(response.payload);
-      if (text == null || text.isEmpty || payload == null) return;
-      await postBackgroundQuickReply(
-        text: text,
-        senderLogin: payload.senderLogin,
+    final plugin = FlutterLocalNotificationsPlugin();
+    try {
+      await plugin.initialize(
+        settings: const InitializationSettings(
+          android: AndroidInitializationSettings('@drawable/ic_stat_gitchat'),
+        ),
+        onDidReceiveBackgroundNotificationResponse:
+            backgroundNotificationResponseHandler,
       );
+    } catch (_) {
+      // Cancel/post below still go through the method channel.
     }
+    await processNotificationResponse(
+      response,
+      postReply: (text, senderLogin) => postBackgroundQuickReply(
+        text: text,
+        senderLogin: senderLogin,
+      ),
+      cancelNotification: (id) => plugin.cancel(id: id),
+    );
   } catch (_) {
     // Background isolate: never crash the notification action.
   }
@@ -268,7 +347,7 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
       final plugin = FlutterLocalNotificationsPlugin();
       await plugin.initialize(
         settings: const InitializationSettings(
-          android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+          android: AndroidInitializationSettings('@drawable/ic_stat_gitchat'),
         ),
         onDidReceiveBackgroundNotificationResponse:
             backgroundNotificationResponseHandler,
@@ -369,7 +448,7 @@ class PushNotificationService {
     try {
       await _plugin.initialize(
         settings: const InitializationSettings(
-          android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+          android: AndroidInitializationSettings('@drawable/ic_stat_gitchat'),
         ),
         onDidReceiveNotificationResponse: _onForegroundNotificationTap,
         onDidReceiveBackgroundNotificationResponse:
@@ -394,6 +473,34 @@ class PushNotificationService {
   }
 
   void _onForegroundNotificationTap(NotificationResponse response) {
+    // Inline Reply in the foreground goes through the same path as the
+    // background isolate: post, then cancel so the spinner stops. A plain
+    // tap (no action) opens the sender's chat instead.
+    if (response.actionId == kReplyActionId ||
+        response.actionId == kMarkReadActionId) {
+      unawaited(processNotificationResponse(
+        response,
+        postReply: (text, senderLogin) async {
+          final client = _client;
+          if (client != null) {
+            try {
+              await client.post<dynamic>('/messages', data: {
+                'recipient_username': senderLogin,
+                'ciphertext': text,
+                'nonce': 'plain-reply',
+                'preview': text,
+              });
+              return true;
+            } catch (_) {
+              return false;
+            }
+          }
+          return postBackgroundQuickReply(text: text, senderLogin: senderLogin);
+        },
+        cancelNotification: (id) => _plugin.cancel(id: id),
+      ));
+      return;
+    }
     final payload = decodeNotificationPayload(response.payload);
     if (payload != null &&
         payload.senderLogin.isNotEmpty &&

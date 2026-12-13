@@ -4,6 +4,7 @@ import 'dart:async';
 import '../../core/api/dio_client.dart';
 import '../../features/auth/models/user.dart';
 import '../../src/rust/core_service.dart';
+import 'chat_repository.dart';
 import 'transport_engine.dart';
 
 /// Hybrid transport: live iroh P2P first, offline hybrid-PQ Worker inbox
@@ -171,7 +172,7 @@ class HybridTransportEngine implements TransportEngine {
         groupId: groupId is String && groupId.isNotEmpty ? groupId : null,
         encryptedPayload: '${item['ciphertext'] ?? item['text'] ?? ''}',
         nonce: '${item['nonce'] ?? ''}',
-        createdAt: (item['created_at'] as num?)?.toInt() ?? 0,
+        createdAt: ChatRepository.parseServerCreatedAt(item['created_at']),
         clientMessageId: item['client_message_id'] as String?,
         status: item['status'] as String?,
       ));

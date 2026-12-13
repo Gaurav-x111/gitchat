@@ -16,6 +16,7 @@ import '../../../core/widgets/github_avatar.dart';
 import '../../bots/bot_models.dart';
 import '../../bots/bot_providers.dart';
 import '../repo_detail_providers.dart';
+import 'github_readme_card.dart' show encodeMarkdownDestSpaces;
 
 void _openSheet(BuildContext context, Widget child) {
   showModalBottomSheet<void>(
@@ -182,7 +183,15 @@ void showReleasesSheet(BuildContext context, String fullName) {
                 if (release.body.isNotEmpty) ...[
                   const SizedBox(height: AppSpacing.sm),
                   MarkdownBody(
-                    data: release.body,
+                    data: encodeMarkdownDestSpaces(release.body),
+                    onTapLink: (text, href, title) {
+                      final uri = href == null ? null : Uri.tryParse(href);
+                      if (uri != null &&
+                          (uri.scheme == 'http' || uri.scheme == 'https')) {
+                        unawaited(launchUrl(uri,
+                            mode: LaunchMode.externalApplication));
+                      }
+                    },
                     styleSheet: MarkdownStyleSheet(
                       p: TextStyle(color: colors.textSecondary, fontSize: 13),
                       code: TextStyle(
@@ -432,7 +441,16 @@ class _IssuesSheetContentState extends ConsumerState<_IssuesSheetContent> {
               ),
               const SizedBox(height: AppSpacing.md),
               MarkdownBody(
-                data: issue.body.isEmpty ? 'No description provided.' : issue.body,
+                data: encodeMarkdownDestSpaces(
+                    issue.body.isEmpty ? 'No description provided.' : issue.body),
+                onTapLink: (text, href, title) {
+                  final uri = href == null ? null : Uri.tryParse(href);
+                  if (uri != null &&
+                      (uri.scheme == 'http' || uri.scheme == 'https')) {
+                    unawaited(launchUrl(uri,
+                        mode: LaunchMode.externalApplication));
+                  }
+                },
                 styleSheet: MarkdownStyleSheet(
                   p: TextStyle(color: colors.textPrimary, fontSize: 14),
                 ),
@@ -633,7 +651,16 @@ class _PullsSheetContentState extends ConsumerState<_PullsSheetContent> {
               ),
               const SizedBox(height: AppSpacing.md),
               MarkdownBody(
-                data: pr.body.isEmpty ? 'No description provided.' : pr.body,
+                data: encodeMarkdownDestSpaces(
+                    pr.body.isEmpty ? 'No description provided.' : pr.body),
+                onTapLink: (text, href, title) {
+                  final uri = href == null ? null : Uri.tryParse(href);
+                  if (uri != null &&
+                      (uri.scheme == 'http' || uri.scheme == 'https')) {
+                    unawaited(launchUrl(uri,
+                        mode: LaunchMode.externalApplication));
+                  }
+                },
                 styleSheet: MarkdownStyleSheet(
                   p: TextStyle(color: colors.textPrimary, fontSize: 14),
                 ),

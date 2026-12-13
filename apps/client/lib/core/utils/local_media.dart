@@ -16,10 +16,65 @@ const int maxLocalMediaBytes = 3 * 1024 * 1024;
 const int maxExploreImageDimension = 1080;
 const int maxExploreImageBytes = 300 * 1024;
 
+/// Upload allowlist mirroring the Worker's `/media/upload` policy:
+/// raster images + PDF only (never SVG/HTML — stored-XSS guard).
+const Set<String> allowedUploadContentTypes = <String>{
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'application/pdf',
+};
+
+String normalizeUploadContentType(String raw) {
+  final ct = raw.toLowerCase().split(';').first.trim();
+  return ct == 'image/jpg' ? 'image/jpeg' : ct;
+}
+
+/// Magic-byte sniff: [bytes] must start with the signature of
+/// [contentType]. Client-side pre-check; the Worker re-validates.
+bool matchesMediaMagicBytes(Uint8List bytes, String contentType) {
+  bool startsWith(List<int> sig, [int offset = 0]) {
+    if (bytes.length < offset + sig.length) return false;
+    for (var i = 0; i < sig.length; i++) {
+      if (bytes[offset + i] != sig[i]) return false;
+    }
+    return true;
+  }
+
+  return switch (normalizeUploadContentType(contentType)) {
+    'image/png' => startsWith(const [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    'image/jpeg' => startsWith(const [0xff, 0xd8, 0xff]),
+    'image/gif' => startsWith(const [0x47, 0x49, 0x46, 0x38]),
+    'image/webp' =>
+      startsWith(const [0x52, 0x49, 0x46, 0x46]) &&
+          startsWith(const [0x57, 0x45, 0x42, 0x50], 8),
+    'application/pdf' => startsWith(const [0x25, 0x50, 0x44, 0x46, 0x2d]),
+    _ => false,
+  };
+}
+
+/// Validate an outbound upload: allowlisted type + matching magic bytes.
+/// Returns an error message, or null when the payload may be sent.
+String? validateUploadMedia(Uint8List bytes, String contentType) {
+  final ct = normalizeUploadContentType(contentType);
+  if (!allowedUploadContentTypes.contains(ct)) {
+    return 'Unsupported file type.';
+  }
+  if (bytes.length > 4 * 1024 * 1024) return 'File is larger than 4 MB.';
+  if (!matchesMediaMagicBytes(bytes, ct)) {
+    return 'File content does not match its type.';
+  }
+  return null;
+}
+
 /// Pure compression: decode [bytes], downscale the longest edge to
 /// [maxDimension], re-encode as JPEG (quality 75, stepping down until the
 /// result is under [maxBytes]), and return a `data:image/jpeg;base64,...`
 /// URI. Undecodable inputs are returned unchanged as PNG data URIs.
+///
+/// Privacy: decode + re-encode drops the original container metadata —
+/// EXIF/GPS location blocks never reach the upload/chat wire.
 String compressImageBytesToDataUri(
   Uint8List bytes, {
   int maxDimension = maxExploreImageDimension,

@@ -113,8 +113,13 @@ export class UserHub {
     try {
       const type = String(frame.type ?? '');
       if (!type.startsWith('call.') && type !== 'message.send' && type !== 'presence') return false;
-      const to = String(frame.to ?? frame.recipient_username ?? frame.recipient ?? '');
+      const to = String(
+        frame.to ?? frame.recipient_username ?? frame.recipient_id ?? frame.recipient ?? frame.peer ?? '',
+      );
       if (!to || !this.env.USER_HUB) return false;
+      // Resolve the recipient canonically (id | github_id | LOWER(username))
+      // so a socket frame addressed to 'ANDSNAP' or a github_id still lands
+      // on that user's canonical hub instance.
       let targetId: string | null = null;
       if (this.env.GITCHAT_D1) {
         try {
@@ -126,6 +131,17 @@ export class UserHub {
         } catch { /* fall through */ }
       }
       if (!targetId) targetId = to;
+      // Blocked pairs never relay (socket frame or FCM wake-up), in
+      // either direction.
+      if (this.env.GITCHAT_D1 && fromUserId !== 'unknown' && targetId !== fromUserId) {
+        try {
+          const blocked = await this.env.GITCHAT_D1
+            .prepare('SELECT 1 AS x FROM user_blocks WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?) LIMIT 1')
+            .bind(fromUserId, targetId, targetId, fromUserId)
+            .first();
+          if (blocked) return false;
+        } catch { /* pre-0009 DB: no blocks to enforce */ }
+      }
       const stub = this.env.USER_HUB.get(this.env.USER_HUB.idFromName(targetId));
       const relayType = type === 'message.send' ? 'message.new' : type;
       await stub.fetch('https://userhub/notify', {

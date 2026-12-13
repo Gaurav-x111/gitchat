@@ -38,6 +38,11 @@ fn classical_version() -> u8 {
     1
 }
 
+/// Best-effort zeroization of a mutable byte buffer (secret material).
+fn wipe(buf: &mut [u8]) {
+    buf.fill(0);
+}
+
 /// Combine the classical and post-quantum shared secrets with HKDF-SHA256.
 fn derive_aead_key(
     ss_classical: &[u8],
@@ -56,8 +61,11 @@ fn derive_aead_key(
 
     let hkdf = Hkdf::<Sha256>::new(None, &ikm);
     let mut key = [0u8; 32];
-    hkdf.expand(&info, &mut key)
-        .map_err(|_| anyhow::anyhow!("HKDF-SHA256 expand failed"))?;
+    let expanded = hkdf.expand(&info, &mut key);
+    // Shared secrets must not linger on the heap after key derivation.
+    let mut ikm = ikm;
+    wipe(&mut ikm);
+    expanded.map_err(|_| anyhow::anyhow!("HKDF-SHA256 expand failed"))?;
     Ok(key)
 }
 
@@ -78,22 +86,27 @@ pub fn encrypt_offline_payload(
     let ephemeral = EphemeralSecret::random();
     let ephemeral_public = PublicKey::from(&ephemeral);
     let ephemeral_pk = *ephemeral_public.as_bytes();
-    let ss_classical = *ephemeral
+    let mut ss_classical = *ephemeral
         .diffie_hellman(&PublicKey::from(recipient_pk))
         .as_bytes();
 
     let mut nonce_bytes = [0u8; 12];
     getrandom(&mut nonce_bytes).map_err(|e| anyhow::anyhow!("nonce generation failed: {e}"))?;
 
-    let (v, alg, pq_ct, aead_key) = match recipient_mlkem768_pub_b64.filter(|s| !s.is_empty()) {
+    let (v, alg, pq_ct, mut aead_key) = match recipient_mlkem768_pub_b64.filter(|s| !s.is_empty()) {
         Some(pq_pub) => {
             let ek_bytes = STANDARD
                 .decode(pq_pub)
                 .context("invalid recipient ML-KEM-768 public key")?;
             let ek = EncapsulationKey768::new_from_slice(&ek_bytes)
                 .map_err(|_| anyhow::anyhow!("invalid ML-KEM-768 encapsulation key"))?;
+            let mut ek_bytes = ek_bytes;
+            wipe(&mut ek_bytes);
             let (ct, ss_pq) = ek.encapsulate();
-            let key = derive_aead_key(&ss_classical, ss_pq.as_slice(), &ephemeral_pk, &recipient_pk)?;
+            let mut ss_pq_copy = [0u8; 32];
+            ss_pq_copy.copy_from_slice(ss_pq.as_slice());
+            let key = derive_aead_key(&ss_classical, &ss_pq_copy, &ephemeral_pk, &recipient_pk)?;
+            wipe(&mut ss_pq_copy);
             (
                 2,
                 HYBRID_ALG.to_string(),
@@ -108,6 +121,8 @@ pub fn encrypt_offline_payload(
     let ciphertext = cipher
         .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_bytes())
         .map_err(|_| anyhow::anyhow!("encryption failed"))?;
+    wipe(&mut aead_key);
+    wipe(&mut ss_classical);
 
     Ok(serde_json::to_string(&Envelope {
         v,
@@ -128,30 +143,31 @@ pub fn decrypt_offline_payload(
 ) -> Result<String> {
     let envelope: Envelope = serde_json::from_str(envelope_json).context("invalid envelope")?;
 
-    let epk_bytes = STANDARD.decode(&envelope.epk).context("invalid envelope epk")?;
-    let epk: [u8; 32] = epk_bytes
+    let mut epk_bytes = STANDARD.decode(&envelope.epk).context("invalid envelope epk")?;
+    let epk: [u8; 32] = epk_bytes.as_slice()
         .try_into()
         .map_err(|_| anyhow::anyhow!("envelope epk must be 32 bytes"))?;
     let shared = secret.diffie_hellman(&PublicKey::from(epk));
 
-    let nonce = STANDARD.decode(&envelope.nonce).context("invalid envelope nonce")?;
+    let mut nonce = STANDARD.decode(&envelope.nonce).context("invalid envelope nonce")?;
     if nonce.len() != 12 {
         anyhow::bail!("envelope nonce must be 12 bytes");
     }
-    let ciphertext = STANDARD
+    let mut ciphertext = STANDARD
         .decode(&envelope.ct)
         .context("invalid envelope ciphertext")?;
 
-    let aead_key = if envelope.v >= 2 {
+    let mut aead_key = if envelope.v >= 2 {
         let pq_ct = envelope
             .pq_ct
             .as_deref()
             .filter(|s| !s.is_empty())
             .context("v2 envelope is missing pq_ct")?;
         let dk = mlkem_dk.context("ML-KEM-768 decapsulation key is unavailable")?;
-        let pq_bytes = STANDARD.decode(pq_ct).context("invalid envelope pq_ct")?;
+        let mut pq_bytes = STANDARD.decode(pq_ct).context("invalid envelope pq_ct")?;
         let ct = Ciphertext::try_from(pq_bytes.as_slice())
             .map_err(|_| anyhow::anyhow!("envelope pq_ct must be 1088 bytes"))?;
+        wipe(&mut pq_bytes);
         let ss_pq = dk.decapsulate(&ct);
         let our_pk = *PublicKey::from(secret).as_bytes();
         derive_aead_key(shared.as_bytes(), ss_pq.as_slice(), &epk, &our_pk)?
@@ -163,6 +179,10 @@ pub fn decrypt_offline_payload(
     let plaintext = cipher
         .decrypt(Nonce::from_slice(&nonce), ciphertext.as_slice())
         .map_err(|_| anyhow::anyhow!("decryption failed: bad key or tampered payload"))?;
+    wipe(&mut aead_key);
+    wipe(&mut ciphertext);
+    wipe(&mut nonce);
+    wipe(&mut epk_bytes);
     String::from_utf8(plaintext).context("plaintext is not UTF-8")
 }
 

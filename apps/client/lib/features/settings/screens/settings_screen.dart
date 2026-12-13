@@ -7,12 +7,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/security/app_logger.dart';
+import '../../../core/security/runtime_integrity_service.dart';
 import '../../../core/theme/app_spacing.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/pq_fingerprint.dart';
 import '../../../core/widgets/github_avatar.dart';
 import '../../../src/rust/core_service.dart';
 import '../../di/providers.dart';
+import '../../di/message_providers.dart';
 import '../../di/pq_providers.dart';
 import '../../bots/bot_providers.dart';
 import '../../bots/widgets/git_hub_bots_settings.dart';
@@ -47,6 +50,91 @@ Future<void> _openByDefaultSettings(BuildContext context) async {
       ));
     }
   }
+}
+
+
+/// Panic wipe: deletes the server account, then every local secret —
+/// Keystore tokens, the Drift message DB, and cached peer keys — and
+/// returns to the sign-in screen. Irreversible; caller confirms first.
+Future<void> wipeAccountAndLocalData(BuildContext context, WidgetRef ref) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: const Text('Delete account & wipe keys?'),
+      content: const Text(
+        'Your GitChat account, posts, messages, and uploaded media will be '
+        'permanently deleted, and all keys/tokens on this device erased. '
+        'This cannot be undone.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(dialogContext).pop(false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(dialogContext).pop(true),
+          child: const Text('Delete everything'),
+        ),
+      ],
+    ),
+  );
+  if (confirmed != true || !context.mounted) return;
+  try {
+    await ref.read(dioClientProvider).delete<dynamic>('/account');
+  } catch (_) {
+    // Offline: local wipe below still proceeds.
+  }
+  try {
+    await ref.read(secureSessionStoreProvider).deleteAll();
+  } catch (_) {}
+  try {
+    final db = ref.read(appDatabaseProvider);
+    await db.delete(db.messages).go();
+    await db.delete(db.offlineInbox).go();
+  } catch (_) {}
+  clearPeerCache();
+  try {
+    await ref.read(authNotifierProvider.notifier).signOut();
+  } catch (_) {}
+  if (context.mounted) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Account deleted and local data wiped.')),
+    );
+    context.go('/auth');
+  }
+}
+
+class _IntegrityTile extends StatefulWidget {
+  const _IntegrityTile({required this.colors});
+  final AppColors colors;
+  @override
+  State<_IntegrityTile> createState() => _IntegrityTileState();
+}
+
+class _IntegrityTileState extends State<_IntegrityTile> {
+  late final Future<RuntimeIntegrityReport> _report =
+      const RuntimeIntegrityService().checkIntegrity();
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<RuntimeIntegrityReport>(
+        future: _report,
+        builder: (context, snapshot) {
+          final report = snapshot.data;
+          final compromised = report?.isCompromised() ?? false;
+          final warning = report?.hasWarning ?? false;
+          return _Tile(
+            icon: compromised ? Icons.warning_amber : Icons.shield_outlined,
+            title: 'Device integrity',
+            subtitle: compromised
+                ? 'Warning: tampering detected — key export blocked'
+                : warning
+                    ? 'Environment warnings (emulator/root signals)'
+                    : 'No tampering signals detected',
+            colors: widget.colors,
+            onTap: () {},
+          );
+        },
+      );
 }
 
 String _statusSubtitle(WidgetRef ref, String username) {
@@ -122,7 +210,7 @@ class SettingsScreen extends ConsumerWidget {
                           error: (error, _) => Padding(
                             padding: const EdgeInsets.all(AppSpacing.md),
                             child: Text(
-                              'Identity unavailable: $error',
+                              'Identity unavailable: ${userVisibleError(error)}',
                               style: Theme.of(context).textTheme.bodySmall,
                             ),
                           ),
@@ -258,6 +346,41 @@ class SettingsScreen extends ConsumerWidget {
                       onChanged: (value) => ref
                           .read(settingsNotifierProvider.notifier)
                           .setDarkMode(value),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AppSpacing.xl),
+                _Section(
+                  title: 'PRIVACY & SECURITY',
+                  colors: colors,
+                  children: [
+                    _SwitchTile(
+                      icon: Icons.screenshot_monitor_outlined,
+                      title: 'Block Screenshots & Screen Recording',
+                      subtitle: 'FLAG_SECURE app-wide + recents cover',
+                      value: settings.blockScreenshots,
+                      colors: colors,
+                      onChanged: (value) => ref
+                          .read(settingsNotifierProvider.notifier)
+                          .setBlockScreenshots(value),
+                    ),
+                    _SwitchTile(
+                      icon: Icons.notifications_off_outlined,
+                      title: 'Hide Message Preview on Lock Screen',
+                      subtitle: 'Show "New encrypted message" instead of text',
+                      value: settings.hideMessagePreview,
+                      colors: colors,
+                      onChanged: (value) => ref
+                          .read(settingsNotifierProvider.notifier)
+                          .setHideMessagePreview(value),
+                    ),
+                    _IntegrityTile(colors: colors),
+                    _Tile(
+                      icon: Icons.delete_forever_outlined,
+                      title: 'Delete Account & Wipe Keys',
+                      subtitle: 'Erase server account + all local keys/data',
+                      colors: colors,
+                      onTap: () => unawaited(wipeAccountAndLocalData(context, ref)),
                     ),
                   ],
                 ),

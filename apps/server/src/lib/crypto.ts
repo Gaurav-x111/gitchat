@@ -21,6 +21,29 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+/**
+ * Constant-time string equality for tokens/secrets: uses WebCrypto
+ * `timingSafeEqual` when available, else a padded XOR loop that never
+ * short-circuits on the first differing byte.
+ */
+export function secretsEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const ba = enc.encode(a);
+  const bb = enc.encode(b);
+  const subtle: any = crypto.subtle as any;
+  if (typeof subtle?.timingSafeEqual === 'function' && ba.length === bb.length) {
+    try {
+      return subtle.timingSafeEqual(ba, bb);
+    } catch { /* fall through to manual loop */ }
+  }
+  let diff = ba.length ^ bb.length;
+  const len = Math.max(ba.length, bb.length);
+  for (let i = 0; i < len; i++) {
+    diff |= (ba[i] ?? 0) ^ (bb[i] ?? 0);
+  }
+  return diff === 0;
+}
+
 function hexToBytes(hex: string): Uint8Array | null {
   if (hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) return null;
   const bytes = new Uint8Array(hex.length / 2);

@@ -490,6 +490,7 @@ class _GifPickerSheet extends ConsumerWidget {
                                 width: double.infinity,
                                 height: double.infinity,
                                 fit: BoxFit.cover,
+                                cacheWidth: 800,
                                 errorBuilder: (context, error, stack) => Icon(
                                   Icons.gif_box_outlined,
                                   color: colors.textSecondary,
@@ -558,6 +559,7 @@ class _LinkPreviewCard extends StatelessWidget {
                 child: Image.network(
                   meta.imageUrl!,
                   fit: BoxFit.cover,
+                  cacheWidth: 800,
                   errorBuilder: (context, error, stack) => Icon(
                     Icons.image_not_supported_outlined,
                     color: colors.textSecondary,
