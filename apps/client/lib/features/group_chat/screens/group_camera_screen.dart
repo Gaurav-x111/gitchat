@@ -240,9 +240,8 @@ class _GroupCameraScreenState extends State<GroupCameraScreen>
   }
 
   Future<void> _pickFromGallery() async {
-    String? path = widget.galleryPicker != null
-        ? await widget.galleryPicker!()
-        : null;
+    String? path =
+        widget.galleryPicker != null ? await widget.galleryPicker!() : null;
     if (path == null && widget.galleryPicker == null) {
       try {
         final file = await ImagePicker().pickImage(source: ImageSource.gallery);
@@ -378,25 +377,43 @@ class _GroupCameraScreenState extends State<GroupCameraScreen>
 
   Widget _preview() {
     final controller = _controller!;
-    final aspect = controller.value.aspectRatio;
     return GestureDetector(
       onScaleStart: (details) => _baseZoom = _zoom,
       onScaleUpdate: (details) async {
-        final next = clampCameraZoom(
-            _baseZoom * details.scale, _minZoom, _maxZoom);
+        final next =
+            clampCameraZoom(_baseZoom * details.scale, _minZoom, _maxZoom);
         if (next == _zoom) return;
         setState(() => _zoom = next);
         try {
           await controller.setZoomLevel(next);
         } catch (_) {}
       },
-      child: Center(
-        child: ClipRect(
-          child: AspectRatio(
-            aspectRatio: aspect > 0 ? aspect : 4 / 3,
-            child: CameraPreview(controller),
-          ),
-        ),
+      // Portrait-safe full-screen preview: cover-fits the whole surface
+      // (no black bars), inverting the sensor ratio for orientation.
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final isPortrait = constraints.maxHeight >= constraints.maxWidth;
+          final reported = controller.value.aspectRatio;
+          final rawRatio = reported > 0 ? reported : 4 / 3;
+          final previewRatio = isPortrait
+              ? (rawRatio > 1 ? 1 / rawRatio : rawRatio)
+              : (rawRatio < 1 ? 1 / rawRatio : rawRatio);
+
+          return ClipRect(
+            child: SizedBox(
+              width: constraints.maxWidth,
+              height: constraints.maxHeight,
+              child: FittedBox(
+                fit: BoxFit.cover,
+                child: SizedBox(
+                  width: constraints.maxWidth,
+                  height: constraints.maxWidth / previewRatio,
+                  child: CameraPreview(controller),
+                ),
+              ),
+            ),
+          );
+        },
       ),
     );
   }
@@ -516,8 +533,7 @@ class _CapturePreviewScreenState extends State<CapturePreviewScreen> {
                         style: const TextStyle(color: Colors.white),
                         decoration: InputDecoration(
                           hintText: 'Add a caption...',
-                          hintStyle:
-                              const TextStyle(color: Colors.white54),
+                          hintStyle: const TextStyle(color: Colors.white54),
                           filled: true,
                           fillColor: Colors.white12,
                           border: OutlineInputBorder(
@@ -537,8 +553,8 @@ class _CapturePreviewScreenState extends State<CapturePreviewScreen> {
                       ),
                       child: IconButton(
                         tooltip: 'Send photo',
-                        icon: const Icon(Icons.send_rounded,
-                            color: Colors.white),
+                        icon:
+                            const Icon(Icons.send_rounded, color: Colors.white),
                         onPressed: () => Navigator.of(context).pop(
                           CapturedPhoto(
                             path: widget.path,

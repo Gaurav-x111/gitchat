@@ -9,7 +9,7 @@ import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import io.flutter.embedding.android.FlutterActivity
+import android.app.Activity
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
@@ -24,7 +24,7 @@ import java.io.File
  * PendingIntent with FLAG_MUTABLE (required so the system can attach the
  * confirmation intent on Android 12-16).
  */
-class ApkInstallerPlugin(private val activity: FlutterActivity) {
+class ApkInstallerPlugin(private val activity: Activity) {
     companion object {
         private const val CHANNEL = "gitchat/apk_installer"
         private const val ACTION_STATUS = "com.example.gitchat.APK_INSTALL_STATUS"
@@ -46,9 +46,9 @@ class ApkInstallerPlugin(private val activity: FlutterActivity) {
                 PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                     @Suppress("DEPRECATION")
                     val confirm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.getParcelableExtra(PackageInstaller.EXTRA_INTENT, Intent::class.java)
+                        intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
                     } else {
-                        intent.getParcelableExtra(PackageInstaller.EXTRA_INTENT) as? Intent
+                        intent.getParcelableExtra(Intent.EXTRA_INTENT) as? Intent
                     }
                     if (confirm != null) {
                         confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -150,9 +150,9 @@ class ApkInstallerPlugin(private val activity: FlutterActivity) {
             pendingSessionId = sessionId
             installer.openSession(sessionId).use { session ->
                 file.inputStream().use { input ->
-                    session.openOutputStream().use { output ->
+                    session.openWrite("update.apk", 0L, file.length()).use { output ->
                         input.copyTo(output)
-                        output.flush()
+                        session.fsync(output)
                     }
                 }
                 val statusIntent = Intent(ACTION_STATUS).setPackage(activity.packageName)
