@@ -14,6 +14,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/github_avatar.dart';
 import '../../../core/widgets/edit_text_dialog.dart';
 import '../../../core/widgets/local_media_image.dart';
+import 'post_media_view.dart';
 import '../../di/providers.dart';
 import '../../profile/widgets/user_profile_sheet.dart';
 
@@ -199,13 +200,18 @@ class PostCard extends ConsumerWidget {
                   _header(context, ref, colors),
                   const SizedBox(height: AppSpacing.md),
                   _content(context, colors),
-                  if (post.imageUrl != null) ...[
+                  if (post.media.isNotEmpty) ...[
                     const SizedBox(height: AppSpacing.md),
-                    _RemoteMedia(url: post.imageUrl!, colors: colors),
-                  ],
-                  if (post.gifUrl != null) ...[
-                    const SizedBox(height: AppSpacing.md),
-                    _RemoteMedia(url: post.gifUrl!, colors: colors, isGif: true),
+                    PostMediaCarousel(media: post.media),
+                  ] else ...[
+                    if (post.imageUrl != null) ...[
+                      const SizedBox(height: AppSpacing.md),
+                      _RemoteMedia(url: post.imageUrl!, colors: colors),
+                    ],
+                    if (post.gifUrl != null) ...[
+                      const SizedBox(height: AppSpacing.md),
+                      _RemoteMedia(url: post.gifUrl!, colors: colors, isGif: true),
+                    ],
                   ],
                   if (post.linkMeta != null) ...[
                     const SizedBox(height: AppSpacing.md),

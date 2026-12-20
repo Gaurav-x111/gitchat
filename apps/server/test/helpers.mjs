@@ -48,6 +48,12 @@ export function createTestDb() {
   sqlite.exec(readFileSync(join(root, 'migrations/0007_device_tokens.sql'), 'utf8'));
   sqlite.exec(readFileSync(join(root, 'migrations/0008_post_interactions.sql'), 'utf8'));
   sqlite.exec(readFileSync(join(root, 'migrations/0009_safety_privacy.sql'), 'utf8'));
+  sqlite.exec(readFileSync(join(root, 'migrations/0010_chat_timeline_replies.sql'), 'utf8'));
+  sqlite.exec(readFileSync(join(root, 'migrations/0011_post_media_and_mentions.sql'), 'utf8'));
+  sqlite.exec(readFileSync(join(root, 'migrations/0012_call_sessions.sql'), 'utf8'));
+  sqlite.exec(readFileSync(join(root, 'migrations/0013_call_engine_hardening.sql'), 'utf8'));
+  sqlite.exec(readFileSync(join(root, 'migrations/0014_group_chat_rich_features.sql'), 'utf8'));
+  sqlite.exec(readFileSync(join(root, 'migrations/0015_notifications_and_activity.sql'), 'utf8'));
   return new FakeD1(sqlite);
 }
 

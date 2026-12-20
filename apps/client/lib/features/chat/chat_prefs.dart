@@ -29,37 +29,64 @@ class ChatThemePreset {
   Color get accent => Color(accentColorValue);
 }
 
+/// Global key read when a peer has no per-chat preferences yet.
+const String kGlobalChatThemeKey = 'global_chat_theme_v1';
+
 const List<ChatThemePreset> kChatThemes = <ChatThemePreset>[
   ChatThemePreset(
       id: 'github-blue',
-      label: 'GitHub Blue',
+      label: 'Midnight Default',
       accentColorValue: 0xFF58A6FF,
       wallpaper: 0),
   ChatThemePreset(
-      id: 'emerald',
-      label: 'Emerald',
+      id: 'github-dimmed',
+      label: 'GitHub Dimmed',
+      accentColorValue: 0xFF79C0FF,
+      wallpaper: 0),
+  ChatThemePreset(
+      id: 'amoled',
+      label: 'AMOLED Pure Black',
+      accentColorValue: 0xFF8B949E,
+      wallpaper: 0),
+  ChatThemePreset(
+      id: 'forest',
+      label: 'Forest Terminal',
       accentColorValue: 0xFF3FB950,
       wallpaper: 1),
   ChatThemePreset(
-      id: 'violet',
-      label: 'Violet',
-      accentColorValue: 0xFFBC8CFF,
+      id: 'ocean',
+      label: 'Ocean Slate',
+      accentColorValue: 0xFF39C5CF,
       wallpaper: 1),
   ChatThemePreset(
-      id: 'amber', label: 'Amber', accentColorValue: 0xFFD29922, wallpaper: 2),
+      id: 'plum',
+      label: 'Sunset Plum',
+      accentColorValue: 0xFFBC8CFF,
+      wallpaper: 2),
   ChatThemePreset(
-      id: 'rose', label: 'Rose', accentColorValue: 0xFFF778BA, wallpaper: 2),
+      id: 'cyber-grid',
+      label: 'Cyber Grid',
+      accentColorValue: 0xFF39FF88,
+      wallpaper: 2),
   ChatThemePreset(
-      id: 'classic-dark',
-      label: 'Classic Dark',
-      accentColorValue: 0xFF30363D,
+      id: 'soft-light',
+      label: 'Soft Light',
+      accentColorValue: 0xFF0969DA,
       wallpaper: 0),
 ];
 
-ChatThemePreset chatThemeById(String id) => kChatThemes.firstWhere(
-      (t) => t.id == id,
-      orElse: () => kChatThemes.first,
-    );
+ChatThemePreset chatThemeById(String id) {
+  if (id == 'emerald') {
+    return kChatThemes.firstWhere((t) => t.id == 'forest');
+  }
+  if (id == 'violet') {
+    return kChatThemes.firstWhere((t) => t.id == 'plum');
+  }
+  return kChatThemes.firstWhere(
+    (t) => t.id == id,
+    orElse: () => kChatThemes.first,
+  );
+}
 
 class ChatPrefs {
   const ChatPrefs({
@@ -131,7 +158,13 @@ class ChatPrefsNotifier extends StateNotifier<ChatPrefs> {
   static ChatPrefs _load(SharedPreferences prefs, String username) {
     try {
       final raw = prefs.getString(chatPrefsKey(username));
-      if (raw == null || raw.isEmpty) return const ChatPrefs();
+      if (raw == null || raw.isEmpty) {
+        final global = prefs.getString(kGlobalChatThemeKey);
+        if (global != null && global.isNotEmpty) {
+          return ChatPrefs(themeId: global);
+        }
+        return const ChatPrefs();
+      }
       final decoded = jsonDecode(raw);
       if (decoded is Map) {
         return ChatPrefs.fromJson(decoded.cast<String, dynamic>());
@@ -139,7 +172,10 @@ class ChatPrefsNotifier extends StateNotifier<ChatPrefs> {
     } on Object catch (_) {
       // Corrupt value: fall back to defaults.
     }
-    return const ChatPrefs();
+    final global = prefs.getString(kGlobalChatThemeKey);
+    return global != null && global.isNotEmpty
+        ? ChatPrefs(themeId: global)
+        : const ChatPrefs();
   }
 
   Future<void> save(ChatPrefs next) async {
@@ -158,7 +194,10 @@ class ChatPrefsNotifier extends StateNotifier<ChatPrefs> {
   Future<void> setDisappearingHours(int hours) =>
       save(state.copyWith(disappearingHours: hours));
 
-  Future<void> setTheme(String themeId) => save(state.copyWith(themeId: themeId));
+  Future<void> setTheme(String themeId) async {
+    await save(state.copyWith(themeId: themeId));
+    await _prefs.setString(kGlobalChatThemeKey, themeId);
+  }
 }
 
 final chatPrefsProvider =

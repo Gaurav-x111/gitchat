@@ -7,6 +7,9 @@ export { verifyGitHubSignature, encryptToken, decryptToken } from '../src/lib/cr
 export { normalizeEvent, detectBotLogin } from '../src/bots/normalize';
 export { sanitizeMarkdown, safeGitHubUrl, safeHttpUrl, isPrivateHostname } from '../src/bots/sanitize';
 export { resetRateLimits, checkRateLimit } from '../src/bots/rate_limit';
+export { resolveIceServers } from '../src/ice';
+export { resolveGifProvider, fetchGifs } from '../src/gif';
+export { extractMentionLogins } from '../src/index';
 export { CallRoom } from '../src/do/CallRoom';
 export { UserHub } from '../src/do/UserHub';
 export {

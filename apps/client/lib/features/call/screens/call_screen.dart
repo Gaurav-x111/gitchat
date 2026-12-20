@@ -1,257 +1,19 @@
 import 'dart:async';
 
-import 'package:audioplayers/audioplayers.dart';
-import 'package:flutter/foundation.dart'
-    show defaultTargetPlatform, kIsWeb;
-import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
-import 'package:flutter_webrtc/flutter_webrtc.dart';
-import 'package:flutter_svg/flutter_svg.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:permission_handler/permission_handler.dart';
-
-import '../../di/providers.dart';
-import '../../di/message_providers.dart' show realtimeSocketProvider;
+import 'package:flutter_svg/flutter_svg.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../core/api/dio_client.dart';
-import '../../../core/security/app_logger.dart';
 import '../../../core/theme/app_spacing.dart';
 import '../../../core/theme/app_theme.dart';
-import '../../../core/utils/github_avatar_url.dart';
 import '../../../core/widgets/github_avatar.dart';
-
-/// Avatar URL for a remote call participant: explicit URL wins, otherwise
-/// GitHub's username endpoint (`https://github.com/<user>.png?size=200`).
-String resolvePeerAvatarUrl({required String username, String explicit = ''}) =>
-    explicit.trim().isNotEmpty
-        ? explicit.trim()
-        : githubAvatarUrl(username, size: 200);
-
-/// Mobile platforms route flips through the native camera switcher.
-/// `defaultTargetPlatform` is used instead of `dart:io` Platform so this
-/// file stays web-safe to compile.
-bool isMobileCameraPlatform() =>
-    !kIsWeb &&
-    (defaultTargetPlatform == TargetPlatform.android ||
-        defaultTargetPlatform == TargetPlatform.iOS);
-
-typedef CameraSwitcher = Future<bool> Function(MediaStreamTrack track);
-
-/// Ringback-tone seam. Production wraps `audioplayers`' [AudioPlayer];
-/// tests inject a player whose every call throws [PlatformException]
-/// (`AndroidAudioError / IllegalStateException` from
-/// `MediaPlayerWrapper.prepare` / `WrappedPlayer.stop`) to prove call
-/// setup continues without an error banner or stack trace on screen.
-abstract class RingtonePlayer {
-  Future<void> playLoop();
-  Future<void> stop();
-  Future<void> dispose();
-}
-
-/// Default [RingtonePlayer] over a real [AudioPlayer]. Callers must go
-/// through the serialized safe wrappers in [_CallScreenState] — never
-/// call this directly while a `prepareAsync` may be in flight.
-class AudioPlayersRingtonePlayer implements RingtonePlayer {
-  AudioPlayersRingtonePlayer([AudioPlayer? player])
-      : _player = player ?? AudioPlayer();
-
-  final AudioPlayer _player;
-
-  @override
-  Future<void> playLoop() async {
-    await _player.setReleaseMode(ReleaseMode.loop);
-    await _player.play(AssetSource('audio/call_ringtone.wav'));
-  }
-
-  @override
-  Future<void> stop() => _player.stop();
-
-  @override
-  Future<void> dispose() => _player.dispose();
-}
-
-/// Flip seam: production uses flutter_webrtc's [Helper.switchCamera]
-/// (required on Android to toggle the physical front/back lenses);
-/// tests inject a recording switcher.
-Future<bool> flipCameraTrack(
-  MediaStreamTrack track, {
-  CameraSwitcher? switcher,
-}) =>
-    (switcher ?? Helper.switchCamera)(track);
-
-/// Live progress of a call, for the status line above the tiles.
-enum CallPhase { ringing, connecting, connected, ended }
-
-/// `00:01`-style duration for the connected timer (mm:ss, h:mm:ss past 1h).
-String formatCallDuration(Duration d) {
-  String two(int n) => n.toString().padLeft(2, '0');
-  final totalSeconds = d.inSeconds < 0 ? 0 : d.inSeconds;
-  final hours = totalSeconds ~/ 3600;
-  final minutes = (totalSeconds % 3600) ~/ 60;
-  final seconds = totalSeconds % 60;
-  return hours > 0
-      ? '$hours:${two(minutes)}:${two(seconds)}'
-      : '${two(minutes)}:${two(seconds)}';
-}
-
-/// Status line text: Ringing @user... -> Connecting audio/video... ->
-/// Connected · 00:01.
-String callStatusLabel({
-  required CallPhase phase,
-  required String username,
-  required bool isVideo,
-  required Duration duration,
-}) =>
-    switch (phase) {
-      CallPhase.ringing => 'Ringing @$username...',
-      CallPhase.connecting =>
-        'Connecting ${isVideo ? 'audio/video' : 'audio'}...',
-      CallPhase.connected => 'Connected · ${formatCallDuration(duration)}',
-      CallPhase.ended => 'Call ended',
-    };
-
-/// Media constraints with echo cancellation / noise suppression / AGC on
-/// audio and a 720p front-camera preference on video.
-Map<String, dynamic> buildMediaConstraints({required bool isVideo}) =>
-    <String, dynamic>{
-      'audio': <String, dynamic>{
-        'echoCancellation': true,
-        'noiseSuppression': true,
-        'autoGainControl': true,
-      },
-      'video': isVideo
-          ? <String, dynamic>{
-              'facingMode': 'user',
-              'width': <String, dynamic>{'ideal': 1280},
-              'height': <String, dynamic>{'ideal': 720},
-            }
-          : false,
-    };
-
-/// Fallback ICE servers when `GET /calls/ice-servers` is unreachable:
-/// Google + Cloudflare STUN (TURN relay comes from the Worker secrets).
-const List<Map<String, dynamic>> kDefaultIceServers = [
-  {'urls': 'stun:stun.l.google.com:19302'},
-  {'urls': 'stun:stun.cloudflare.com:3478'},
-];
-
-/// Normalize a `/calls/ice-servers` payload into createPeerConnection form.
-List<Map<String, dynamic>> parseIceServersJson(Object? data) {
-  final raw = data is Map ? data['iceServers'] ?? data['ice_servers'] : null;
-  if (raw is! List || raw.isEmpty) return kDefaultIceServers;
-  final parsed = <Map<String, dynamic>>[];
-  for (final entry in raw) {
-    if (entry is! Map) continue;
-    final urls = entry['urls'] ?? entry['url'];
-    if (urls == null) continue;
-    parsed.add(Map<String, dynamic>.from(entry)..['urls'] = urls);
-  }
-  return parsed.isEmpty ? kDefaultIceServers : parsed;
-}
-
-/// Configuration for createPeerConnection (unified-plan, small ICE pool).
-Map<String, dynamic> peerConnectionConfig(List<Map<String, dynamic>> iceServers) =>
-    <String, dynamic>{
-      'iceServers': iceServers,
-      'sdpSemantics': 'unified-plan',
-      'iceCandidatePoolSize': 4,
-    };
-
-/// Buffers remote ICE candidates until `setRemoteDescription` resolves,
-/// then flushes them in arrival order. [add] returns the candidates to
-/// apply immediately (empty while buffering).
-class IceCandidateBuffer<T> {
-  final List<T> _pending = <T>[];
-  bool _remoteDescriptionSet = false;
-
-  bool get hasRemoteDescription => _remoteDescriptionSet;
-  int get pendingCount => _pending.length;
-
-  List<T> add(T candidate) {
-    if (!_remoteDescriptionSet) {
-      _pending.add(candidate);
-      return const [];
-    }
-    return [candidate];
-  }
-
-  List<T> markRemoteDescriptionSet() {
-    _remoteDescriptionSet = true;
-    final flushed = List<T>.of(_pending);
-    _pending.clear();
-    return flushed;
-  }
-}
-
-/// Tear down a call's media in the exact order Android needs to drop
-/// the microphone privacy indicator immediately:
-///   1. local tracks stopped (disabled first), stream disposed;
-///   2. remote tracks stopped, stream disposed;
-///   3. renderer `srcObject`s nulled BEFORE renderer disposal;
-///   4. peer connection closed, then disposed;
-///   5. audio routing reset + CallKit session dismissed.
-/// Every step is best-effort isolated: one failing platform call never
-/// skips the rest. Idempotency is the caller's guard (see
-/// `_CallScreenState._cleanupMedia`).
-Future<void> cleanupCallMedia({
-  MediaStream? localStream,
-  MediaStream? remoteStream,
-  RTCVideoRenderer? localRenderer,
-  RTCVideoRenderer? remoteRenderer,
-  RTCPeerConnection? peerConnection,
-  Future<void> Function(bool)? setSpeakerphoneOn,
-  Future<void> Function()? endAllCalls,
-}) async {
-  // 1. Local tracks first — this is what releases the hardware mic.
-  try {
-    for (final track in localStream?.getTracks() ??
-        const <MediaStreamTrack>[]) {
-      track.enabled = false;
-      await track.stop();
-    }
-  } catch (_) {}
-  try {
-    await localStream?.dispose();
-  } catch (_) {}
-  // 2. Remote tracks/streams.
-  try {
-    for (final track in remoteStream?.getTracks() ??
-        const <MediaStreamTrack>[]) {
-      track.enabled = false;
-      await track.stop();
-    }
-  } catch (_) {}
-  try {
-    await remoteStream?.dispose();
-  } catch (_) {}
-  // 3. Detach renderers before disposing them.
-  try {
-    localRenderer?.srcObject = null;
-  } catch (_) {}
-  try {
-    remoteRenderer?.srcObject = null;
-  } catch (_) {}
-  try {
-    await localRenderer?.dispose();
-  } catch (_) {}
-  try {
-    await remoteRenderer?.dispose();
-  } catch (_) {}
-  // 4. Peer connection: close, then dispose.
-  try {
-    await peerConnection?.close();
-  } catch (_) {}
-  try {
-    await peerConnection?.dispose();
-  } catch (_) {}
-  // 5. Audio routing reset + dismiss any CallKit session.
-  try {
-    await (setSpeakerphoneOn ?? Helper.setSpeakerphoneOn)(false);
-  } catch (_) {}
-  try {
-    await (endAllCalls ?? FlutterCallkitIncoming.endAllCalls)();
-  } catch (_) {}
-}
+import '../../di/message_providers.dart' show realtimeSocketProvider;
+import '../../di/providers.dart';
+import '../call_engine_controller.dart';
+export '../call_engine_controller.dart';
 
 /// Rear cameras report a landscape sensor; in portrait the preview needs
 /// a 90° correction. [manualQuarterTurns] is the user's failsafe offset.
@@ -263,10 +25,6 @@ int rearCameraQuarterTurns({
   final auto = (!isFrontCamera && isPortrait) ? 1 : 0;
   return (auto + manualQuarterTurns) % 4;
 }
-
-/// Sends one signaling event; production POSTs `/calls/signal`.
-typedef CallSignalSender = Future<Map<String, dynamic>?> Function(
-    Map<String, dynamic> payload);
 
 class CallScreen extends ConsumerStatefulWidget {
   const CallScreen({
@@ -315,462 +73,117 @@ class CallScreen extends ConsumerStatefulWidget {
 }
 
 class _CallScreenState extends ConsumerState<CallScreen> {
-  late bool _muted;
-  late bool _cameraOff;
-  bool _ended = false;
-  bool _mediaReady = false;
-  bool _rendererInitialized = false;
-  String? _mediaError;
+  late final CallSessionEngine _engine;
   final List<String> _extraPeers = <String>[];
-  final RTCVideoRenderer _localRenderer = RTCVideoRenderer();
-  final RTCVideoRenderer _remoteRenderer = RTCVideoRenderer();
-  late final RingtonePlayer _ringtonePlayer;
-  bool _ringtoneDisposed = false;
-
-  /// Serializes every ringtone op so `stop()` can never race an in-flight
-  /// `prepareAsync()` inside audioplayers (the IllegalStateException
-  /// crash). The chain itself never completes with an error.
-  Future<void> _ringtoneChain = Future<void>.value();
-
-  Future<void> _enqueueRingtone(Future<void> Function() op) {
-    final run = _ringtoneChain.then((_) async {
-      try {
-        await op();
-      } on Object catch (e) {
-        // Non-blocking by contract: log and swallow. A ringback failure
-        // must never set _mediaError, show a banner, or abort WebRTC.
-        AppLog.warn('ringtone op failed (ignored)', e);
-      }
-    });
-    _ringtoneChain = run;
-    return run;
-  }
-
-  /// Play the ringback loop, serialized and fully failure-swallowed.
-  Future<void> _safePlayRingtone() => _enqueueRingtone(_ringtonePlayer.playLoop);
-
-  /// Stop the ringback tone, serialized after any in-flight play and
-  /// fully failure-swallowed (never throws PlatformException upward).
-  Future<void> _safeStopRingtone() => _enqueueRingtone(_ringtonePlayer.stop);
-
-  Future<void> _safeDisposeRingtone() {
-    if (_ringtoneDisposed) return Future<void>.value();
-    _ringtoneDisposed = true;
-    return _enqueueRingtone(_ringtonePlayer.dispose);
-  }
-  MediaStream? _localStream;
-  MediaStream? _remoteStream;
-  RTCPeerConnection? _peerConnection;
-  bool _cleanupDone = false;
+  bool _cautionDismissed = false;
+  bool _endingUi = false;
   String _facingMode = 'user';
   bool _isFrontCamera = true;
   int _manualQuarterTurns = 0;
 
-  bool _effectiveVideo = false;
-  bool _speakerOn = false;
-  bool _remoteVideoReady = false;
-  CallPhase _phase = CallPhase.ringing;
-  Duration _callDuration = Duration.zero;
-  DateTime? _connectedAt;
-  Timer? _durationTimer;
-  String? _callId;
-  bool _restartAttempted = false;
-  final IceCandidateBuffer<RTCIceCandidate> _pendingCandidates =
-      IceCandidateBuffer<RTCIceCandidate>();
-  StreamSubscription<Map<String, dynamic>>? _eventSub;
-
   @override
   void initState() {
     super.initState();
-    _ringtonePlayer = widget.ringtonePlayer ?? AudioPlayersRingtonePlayer();
-    _muted = false;
-    _cameraOff = !widget.video;
-    _effectiveVideo = widget.video;
-    _speakerOn = widget.video;
-    _phase = widget.incoming ? CallPhase.connecting : CallPhase.ringing;
-    unawaited(_startCall());
+    final hub = ref.read(callEngineHubProvider);
+    final existing = hub.activeEngine;
+    if (existing != null &&
+        !existing.ended &&
+        (existing.roomId == widget.roomId ||
+            (existing.callId != null && existing.callId == widget.roomId))) {
+      _engine = existing;
+    } else {
+      final engine = CallSessionEngine(
+        hub: hub,
+        username: widget.username,
+        roomId: widget.roomId,
+        incoming: widget.incoming,
+        videoRequested: widget.video,
+        signalSender: widget.signalSender,
+        iceServersLoader: widget.iceServersLoader,
+        events: widget.events,
+        ringtonePlayer: widget.ringtonePlayer,
+      );
+      hub.activeEngine = engine;
+      _engine = engine;
+    }
+    _engine.attachView(
+      dioGetter: _dioOrNull,
+      wsSend: _wsSend,
+      onChanged: _onEngineChanged,
+      onRemoteEnd: _onRemoteEnd,
+      onMediaNotice: _onMediaNotice,
+      onPopRequested: _onPopRequested,
+    );
+    _engine.startIfNeeded();
   }
 
   @override
   void dispose() {
-    _durationTimer?.cancel();
-    _eventSub?.cancel();
-    unawaited(_cleanupMedia());
+    // Detached-engine contract: disposing the route/view only detaches UI
+    // listeners. A live call continues in the app-scoped engine.
+    _engine.detachView();
     super.dispose();
   }
 
-  Future<void> _startCall() async {
-    // Ringback first (serialized + failure-swallowed): the callee hears
-    // ringing immediately, and a slow/failing renderer init or a throwing
-    // audioplayers prepare can never block or break call setup.
-    await _safePlayRingtone();
-    // Renderers next: initializing after srcObject attach races the
-    // native surface (and remote video needs its renderer up front).
-    try {
-      await _localRenderer.initialize();
-      await _remoteRenderer.initialize();
-      _rendererInitialized = true;
-    } on Object catch (_) {
-      // No native WebRTC (tests/desktop stub): local UI still renders.
-    }
-    if (!mounted) return;
-    final micGranted = await _requestMicPermission();
-    if (!mounted) return;
-    if (!micGranted) {
-      await _safeStopRingtone();
-      if (mounted) {
-        setState(() => _mediaError =
-            'Microphone access is required to join a call.');
-      }
-      return;
-    }
-    var effectiveVideo = widget.video;
-    if (widget.video) {
-      effectiveVideo = await _requestCameraPermission();
-      if (!effectiveVideo && mounted) {
-        // Denied camera on a video call: snackbar + audio-only fallback
-        // instead of aborting the call.
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Camera permission denied — continuing audio-only'),
-          ),
-        );
-      }
-    }
-    _effectiveVideo = effectiveVideo;
-    _cameraOff = !effectiveVideo;
-    _speakerOn = effectiveVideo;
-    try {
-      await Helper.setSpeakerphoneOn(effectiveVideo);
-    } on Object catch (_) {
-      // Audio routing is best-effort off-device.
-    }
-    try {
-      final stream = await navigator.mediaDevices.getUserMedia(
-        buildMediaConstraints(isVideo: effectiveVideo),
-      );
-      if (!mounted) {
-        await _stopStream(stream);
-        return;
-      }
-      setState(() {
-        _localStream = stream;
-        if (_rendererInitialized) {
-          _localRenderer.srcObject = stream;
-        }
-        _mediaReady = true;
-      });
-      await _safeStopRingtone();
-      await _setupPeerConnection(stream, effectiveVideo);
-    } on Object catch (error) {
-      await _safeStopRingtone();
-      if (mounted) {
-        setState(() => _mediaError = 'Could not start media: ${userVisibleError(error)}');
-      }
-    }
-  }
-
-  Future<bool> _requestMicPermission() async {
-    try {
-      final status = await Permission.microphone.request();
-      return status.isGranted;
-    } on Object {
-      return false;
-    }
-  }
-
-  Future<bool> _requestCameraPermission() async {
-    try {
-      final status = await Permission.camera.request();
-      return status.isGranted;
-    } on Object {
-      return false;
-    }
-  }
-
-  DioClient? _dioClientOrNull() {
+  DioClient? _dioOrNull() {
     try {
       return ref.read(dioClientProvider);
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<Map<String, dynamic>?> _signal(Map<String, dynamic> payload) async {
-    final body = <String, dynamic>{
-      ...payload,
-      'to': widget.username,
-      'room_id': widget.roomId,
-      if (_callId != null) 'call_id': _callId,
-    };
-    try {
-      if (widget.signalSender != null) return await widget.signalSender!(body);
-      final client = _dioClientOrNull();
-      if (client == null) return null;
-      final response = await client.post<Map<String, dynamic>>(
-        '/calls/signal',
-        data: body,
-      );
-      return response.data;
     } on Object {
       return null;
     }
   }
 
-  Future<List<Map<String, dynamic>>> _loadIceServers() async {
+  bool _wsSend(Map<String, dynamic> body) {
     try {
-      if (widget.iceServersLoader != null) return await widget.iceServersLoader!();
-      final client = _dioClientOrNull();
-      if (client == null) return kDefaultIceServers;
-      final response = await client.get<dynamic>('/calls/ice-servers');
-      return parseIceServersJson(response.data);
+      return ref.read(realtimeSocketProvider).send(body);
     } on Object {
-      return kDefaultIceServers;
+      return false;
     }
   }
 
-  Stream<Map<String, dynamic>>? _eventsOrNull() {
-    if (widget.events != null) return widget.events;
-    try {
-      return ref.read(realtimeSocketProvider).events;
-    } catch (_) {
-      return null;
-    }
+  void _onEngineChanged() {
+    if (!mounted) return;
+    setState(() {});
   }
 
-  Future<void> _setupPeerConnection(
-      MediaStream stream, bool effectiveVideo) async {
-    final pc = await _createPeerConnection();
-    if (pc == null || !mounted) return;
-    pc.onIceCandidate = (candidate) {
-      unawaited(_signal({
-        'type': 'call.ice',
-        'candidate': candidate.toMap(),
-      }));
-    };
-    pc.onTrack = (event) {
-      if (event.streams.isNotEmpty) {
-        _remoteStream = event.streams.first;
-        if (_rendererInitialized) {
-          _remoteRenderer.srcObject = event.streams.first;
-        }
-        if (mounted) setState(() => _remoteVideoReady = true);
-      }
-    };
-    pc.onIceConnectionState = (state) {
-      if (state == RTCIceConnectionState.RTCIceConnectionStateConnected ||
-          state == RTCIceConnectionState.RTCIceConnectionStateCompleted) {
-        _markConnected();
-      } else if ((state == RTCIceConnectionState.RTCIceConnectionStateDisconnected ||
-              state == RTCIceConnectionState.RTCIceConnectionStateFailed) &&
-          !_restartAttempted &&
-          !_ended) {
-        _restartAttempted = true;
-        unawaited(_restartIceAndReoffer(pc));
-      }
-    };
-    final events = _eventsOrNull();
-    _eventSub = events?.listen(_onSignalEvent, onError: (_) {});
-    // Tracks BEFORE createOffer (order matters for m-line negotiation).
-    for (final track in [
-      ...stream.getAudioTracks(),
-      ...stream.getVideoTracks(),
-    ]) {
-      await pc.addTrack(track, stream);
-    }
-    if (widget.incoming) return; // answer arrives via call.offer below
-    final invite = await _signal({
-      'type': 'call.invite',
-      'video': effectiveVideo,
-    });
-    _callId = invite?['call_id'] as String? ?? _callId;
-    final offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    await _signal({
-      'type': 'call.offer',
-      'sdp': offer.sdp,
-      'video': effectiveVideo,
-    });
-    if (mounted && _phase == CallPhase.ringing) {
-      setState(() => _phase = CallPhase.connecting);
-    }
+  void _onRemoteEnd(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(content: Text(message)),
+    );
   }
 
-  Future<RTCPeerConnection?> _createPeerConnection() async {
-    try {
-      final iceServers = await _loadIceServers();
-      final pc = await createPeerConnection(peerConnectionConfig(iceServers));
-      if (mounted) setState(() => _peerConnection = pc);
-      return pc;
-    } on Object {
-      return null;
-    }
+  void _onMediaNotice(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(content: Text(message)),
+    );
   }
 
-  Future<void> _restartIceAndReoffer(RTCPeerConnection pc) async {
-    try {
-      await pc.restartIce();
-      final offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      await _signal({'type': 'call.offer', 'sdp': offer.sdp});
-    } on Object catch (_) {
-      // Next ICE state change / hangup tears down cleanly.
-    }
-  }
-
-  void _markConnected() {
-    if (_connectedAt != null) return;
-    _connectedAt = DateTime.now();
-    if (mounted) {
-      setState(() {
-        _phase = CallPhase.connected;
-        _callDuration = Duration.zero;
-      });
-    }
-    unawaited(_safeStopRingtone());
-    _durationTimer?.cancel();
-    _durationTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (!mounted || _connectedAt == null) return;
-      setState(() =>
-          _callDuration = DateTime.now().difference(_connectedAt!));
-    });
-  }
-
-  Future<void> _applyRemoteDescription(RTCSessionDescription description) async {
-    final pc = _peerConnection;
-    if (pc == null) return;
-    await pc.setRemoteDescription(description);
-    for (final candidate in _pendingCandidates.markRemoteDescriptionSet()) {
-      try {
-        await pc.addCandidate(candidate);
-      } on Object catch (_) {}
-    }
-  }
-
-  Future<void> _onSignalEvent(Map<String, dynamic> event) async {
-    final type = event['type'] as String?;
-    if (type == null || !type.startsWith('call.')) return;
-    final pc = _peerConnection;
-    switch (type) {
-      case 'call.ringing':
-        if (mounted && _phase == CallPhase.ringing) {
-          setState(() => _phase = CallPhase.connecting);
-        }
-      case 'call.offer':
-        final sdp = event['sdp'] as String?;
-        if (pc == null || sdp == null) return;
-        await _applyRemoteDescription(RTCSessionDescription(sdp, 'offer'));
-        final answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        await _signal({
-          'type': 'call.answer',
-          'sdp': answer.sdp,
-          'video': _effectiveVideo,
-        });
-        if (mounted) setState(() => _phase = CallPhase.connecting);
-      case 'call.answer':
-        final sdp = event['sdp'] as String?;
-        if (pc == null || sdp == null) return;
-        await _applyRemoteDescription(RTCSessionDescription(sdp, 'answer'));
-      case 'call.ice':
-        final raw = event['candidate'];
-        if (raw is! Map) return;
-        final candidate = RTCIceCandidate(
-          raw['candidate'] as String? ?? '',
-          raw['sdpMid'] as String?,
-          (raw['sdpMLineIndex'] as num?)?.toInt(),
-        );
-        if (pc == null) return;
-        for (final ready in _pendingCandidates.add(candidate)) {
-          try {
-            await pc.addCandidate(ready);
-          } on Object catch (_) {}
-        }
-      case 'call.accept':
-        if (mounted) setState(() => _phase = CallPhase.connecting);
-      case 'call.reject':
-      case 'call.hangup':
-      case 'call.ended':
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(type == 'call.reject'
-                  ? '@${widget.username} declined the call'
-                  : '@${widget.username} ended the call'),
-            ),
-          );
-          _endCall();
-        }
-    }
+  void _onPopRequested() {
+    if (!mounted) return;
+    final navigator = Navigator.of(context, rootNavigator: true);
+    if (navigator.canPop()) navigator.pop();
   }
 
   Future<void> _toggleSpeaker() async {
-    final on = !_speakerOn;
-    setState(() => _speakerOn = on);
-    try {
-      await Helper.setSpeakerphoneOn(on);
-    } on Object catch (_) {
-      // Best-effort off-device.
-    }
+    await _engine.toggleSpeaker();
   }
 
+  void _toggleMic() => _engine.toggleMic();
+
+  void _toggleCamera() => _engine.toggleCamera();
+
   Future<void> _stopStream(MediaStream stream) async {
-    for (final track in [
-      ...stream.getAudioTracks(),
-      ...stream.getVideoTracks()
-    ]) {
+    for (final track in stream.getTracks()) {
       await track.stop();
     }
     await stream.dispose();
   }
 
-  /// Idempotent full media teardown: safe to call from End Call, remote
-  /// hangup/reject/ended, and [dispose] — only the first call runs, in
-  /// [cleanupCallMedia]'s exact order (mic tracks first).
-  Future<void> _cleanupMedia() async {
-    if (_cleanupDone) return;
-    _cleanupDone = true;
-    _durationTimer?.cancel();
-    await _eventSub?.cancel();
-    _eventSub = null;
-    await _safeStopRingtone();
-    final localStream = _localStream;
-    _localStream = null;
-    final remoteStream = _remoteStream;
-    _remoteStream = null;
-    final peerConnection = _peerConnection;
-    _peerConnection = null;
-    await cleanupCallMedia(
-      localStream: localStream,
-      remoteStream: remoteStream,
-      localRenderer: _rendererInitialized ? _localRenderer : null,
-      remoteRenderer: _rendererInitialized ? _remoteRenderer : null,
-      peerConnection: peerConnection,
-    );
-    await _safeDisposeRingtone();
-  }
-
-  void _toggleMic() {
-    final muted = !_muted;
-    for (final track
-        in _localStream?.getAudioTracks() ?? <MediaStreamTrack>[]) {
-      track.enabled = !muted;
-    }
-    setState(() => _muted = muted);
-  }
-
-  void _toggleCamera() {
-    final off = !_cameraOff;
-    for (final track
-        in _localStream?.getVideoTracks() ?? <MediaStreamTrack>[]) {
-      track.enabled = !off;
-    }
-    setState(() => _cameraOff = off);
-  }
-
   Future<void> _flipCamera() async {
-    final stream = _localStream;
-    if (stream == null || _cameraOff) return;
+    final stream = _engine.localStream;
+    if (stream == null || _engine.cameraOff) return;
     try {
       // Mobile (Android/iOS): switch the physical lens in place. Re-capturing
       // with a new facingMode does not toggle cameras on Android.
@@ -828,7 +241,9 @@ class _CallScreenState extends ConsumerState<CallScreen> {
       for (final track in media.getVideoTracks()) {
         await stream.addTrack(track);
       }
-      if (_rendererInitialized) _localRenderer.srcObject = stream;
+      if (_engine.rendererInitialized) {
+        _engine.localRenderer.srcObject = stream;
+      }
       setState(() {
         _facingMode = next;
         _isFrontCamera = next == 'user';
@@ -851,10 +266,8 @@ class _CallScreenState extends ConsumerState<CallScreen> {
   }
 
   void _endCall() {
-    if (_ended) return;
-    _ended = true;
-    if (mounted) setState(() => _phase = CallPhase.ended);
-    unawaited(_signal({'type': 'call.hangup'}));
+    if (_endingUi) return;
+    _endingUi = true;
     // Pop FIRST so the user can always hang up; media/signaling teardown
     // runs asynchronously afterwards and can never trap the screen.
     final navigator = Navigator.of(context, rootNavigator: true);
@@ -863,12 +276,12 @@ class _CallScreenState extends ConsumerState<CallScreen> {
     } else {
       Navigator.of(context).maybePop();
     }
-    unawaited(_cleanupAfterEnd());
+    unawaited(_teardownAfterEnd());
   }
 
-  Future<void> _cleanupAfterEnd() async {
+  Future<void> _teardownAfterEnd() async {
     try {
-      await _cleanupMedia().timeout(const Duration(seconds: 3));
+      await _engine.userHangup().timeout(const Duration(seconds: 3));
     } on Object catch (_) {
       // Best-effort teardown after the route has already popped.
     }
@@ -879,6 +292,15 @@ class _CallScreenState extends ConsumerState<CallScreen> {
     final colors = Theme.of(context).brightness == Brightness.dark
         ? AppColors.dark
         : AppColors.light;
+    final engine = _engine;
+    final effectiveVideo = engine.effectiveVideo;
+    final cameraOff = engine.cameraOff;
+    final muted = engine.muted;
+    final speakerOn = engine.speakerOn;
+    final caution = _cautionDismissed ? null : engine.strictNetworkCaution;
+    final showPermissionAction =
+        engine.micPermissionPermanentlyDenied ||
+            engine.cameraPermissionPermanentlyDenied;
 
     return Scaffold(
       backgroundColor: colors.bgCanvas,
@@ -890,15 +312,66 @@ class _CallScreenState extends ConsumerState<CallScreen> {
       ),
       body: Column(
         children: [
-          if (_mediaError != null)
+          if (engine.mediaError != null)
             Padding(
               padding: const EdgeInsets.symmetric(
                 horizontal: AppSpacing.md,
                 vertical: AppSpacing.sm,
               ),
               child: Text(
-                _mediaError!,
+                engine.mediaError!,
                 style: TextStyle(fontSize: 12, color: colors.dangerRed),
+              ),
+            ),
+          if (showPermissionAction)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: AppSpacing.sm),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  onPressed: () => unawaited(engine.openAppSettingsAction()),
+                  child: const Text('Open App Settings'),
+                ),
+              ),
+            ),
+          if (caution != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                AppSpacing.md,
+                AppSpacing.xs,
+                AppSpacing.sm,
+                0,
+              ),
+              child: Container(
+                padding: const EdgeInsets.only(left: AppSpacing.sm),
+                decoration: BoxDecoration(
+                  color: colors.bgElevated,
+                  borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
+                  border: Border.all(color: colors.borderSubtle),
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.wifi_tethering_error_rounded,
+                        size: 18, color: colors.accentPurple),
+                    const SizedBox(width: AppSpacing.xs),
+                    Expanded(
+                      child: Text(
+                        caution,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: colors.textPrimary,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Dismiss',
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(Icons.close, size: 18),
+                      onPressed: () =>
+                          setState(() => _cautionDismissed = true),
+                    ),
+                  ],
+                ),
               ),
             ),
           Padding(
@@ -910,10 +383,10 @@ class _CallScreenState extends ConsumerState<CallScreen> {
               alignment: Alignment.centerLeft,
               child: Text(
                 callStatusLabel(
-                  phase: _phase,
+                  phase: engine.phase,
                   username: widget.username,
-                  isVideo: _effectiveVideo,
-                  duration: _callDuration,
+                  isVideo: effectiveVideo,
+                  duration: engine.callDuration,
                 ),
                 style: TextStyle(fontSize: 12, color: colors.textSecondary),
               ),
@@ -937,48 +410,49 @@ class _CallScreenState extends ConsumerState<CallScreen> {
                           height: 48,
                           fit: BoxFit.contain,
                         ),
-                  hasVideo: _effectiveVideo && _mediaReady && !_cameraOff,
-                  hasAudio: !_muted,
-                  videoView: _effectiveVideo && _mediaReady && !_cameraOff
-                      ? Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            Builder(
-                              builder: (context) {
-                                final turns = rearCameraQuarterTurns(
-                                  isFrontCamera: _isFrontCamera,
-                                  isPortrait:
-                                      MediaQuery.orientationOf(context) ==
+                  hasVideo: effectiveVideo && engine.mediaReady && !cameraOff,
+                  hasAudio: !muted,
+                  videoView:
+                      effectiveVideo && engine.mediaReady && !cameraOff
+                          ? Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                Builder(
+                                  builder: (context) {
+                                    final turns = rearCameraQuarterTurns(
+                                      isFrontCamera: _isFrontCamera,
+                                      isPortrait: MediaQuery.orientationOf(
+                                              context) ==
                                           Orientation.portrait,
-                                  manualQuarterTurns: _manualQuarterTurns,
-                                );
-                                final view = RTCVideoView(
-                                  _localRenderer,
-                                  mirror: _isFrontCamera,
-                                  objectFit: RTCVideoViewObjectFit
-                                      .RTCVideoViewObjectFitCover,
-                                );
-                                return turns == 0
-                                    ? view
-                                    : RotatedBox(
-                                        quarterTurns: turns, child: view);
-                              },
-                            ),
-                            Positioned(
-                              top: AppSpacing.sm,
-                              left: AppSpacing.sm,
-                              child: IconButton(
-                                tooltip: 'Rotate preview 90°',
-                                icon: const Icon(Icons.rotate_right,
-                                    color: Colors.white),
-                                onPressed: () => setState(() =>
-                                    _manualQuarterTurns =
-                                        (_manualQuarterTurns + 1) % 4),
-                              ),
-                            ),
-                          ],
-                        )
-                      : null,
+                                      manualQuarterTurns: _manualQuarterTurns,
+                                    );
+                                    final view = RTCVideoView(
+                                      engine.localRenderer,
+                                      mirror: _isFrontCamera,
+                                      objectFit: RTCVideoViewObjectFit
+                                          .RTCVideoViewObjectFitCover,
+                                    );
+                                    return turns == 0
+                                        ? view
+                                        : RotatedBox(
+                                            quarterTurns: turns, child: view);
+                                  },
+                                ),
+                                Positioned(
+                                  top: AppSpacing.sm,
+                                  left: AppSpacing.sm,
+                                  child: IconButton(
+                                    tooltip: 'Rotate preview 90°',
+                                    icon: const Icon(Icons.rotate_right,
+                                        color: Colors.white),
+                                    onPressed: () => setState(() =>
+                                        _manualQuarterTurns =
+                                            (_manualQuarterTurns + 1) % 4),
+                                  ),
+                                ),
+                              ],
+                            )
+                          : null,
                 ),
                 _Tile(
                   isMe: false,
@@ -992,12 +466,13 @@ class _CallScreenState extends ConsumerState<CallScreen> {
                     radius: 24,
                     backgroundColor: colors.bgElevated,
                   ),
-                  hasVideo: _effectiveVideo && _remoteVideoReady,
+                  hasVideo: effectiveVideo && engine.remoteVideoReady,
                   hasAudio: true,
-                  videoView: _effectiveVideo && _remoteVideoReady &&
-                          _rendererInitialized
+                  videoView: effectiveVideo &&
+                          engine.remoteVideoReady &&
+                          engine.rendererInitialized
                       ? RTCVideoView(
-                          _remoteRenderer,
+                          engine.remoteRenderer,
                           objectFit:
                               RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
                         )
@@ -1021,11 +496,11 @@ class _CallScreenState extends ConsumerState<CallScreen> {
           ),
           _ControlBar(
             colors: colors,
-            muted: _muted,
-            cameraOff: _cameraOff,
-            speakerOn: _speakerOn,
-            showCamera: _effectiveVideo,
-            showFlip: _effectiveVideo && !_cameraOff,
+            muted: muted,
+            cameraOff: cameraOff,
+            speakerOn: speakerOn,
+            showCamera: effectiveVideo,
+            showFlip: effectiveVideo && !cameraOff,
             onMute: _toggleMic,
             onCamera: _toggleCamera,
             onSpeaker: () => unawaited(_toggleSpeaker()),

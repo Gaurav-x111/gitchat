@@ -29,3 +29,8 @@ Gitignore rules
 .env*
 apps/client/android/app/google-services.json
 dist/
+
+# Release signing secrets
+**/android/key.properties
+*.jks
+*.keystore

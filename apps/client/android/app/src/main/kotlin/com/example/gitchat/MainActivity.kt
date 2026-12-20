@@ -8,17 +8,18 @@ import android.os.Debug
 import android.provider.Settings
 import android.view.WindowManager
 import java.io.File
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 
-class MainActivity : FlutterActivity() {
+class MainActivity : FlutterFragmentActivity() {
     private var eventSink: EventChannel.EventSink? = null
     private var initialLink: String? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        ApkInstallerPlugin(this).register(flutterEngine.dartExecutor.binaryMessenger)
         initialLink = intent?.data?.toString()
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "gitchat/deeplinks")

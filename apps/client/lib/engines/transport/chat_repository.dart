@@ -319,11 +319,18 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
     if (raw is String && raw.isNotEmpty) {
       final asInt = int.tryParse(raw);
       if (asInt != null) return asInt;
-      final parsed = DateTime.tryParse(raw.replaceFirst(' ', 'T'));
+      var iso = raw.trim().replaceFirst(' ', 'T');
+      if (!RegExp(r'(Z|[+-]\d{2}:?\d{2})$').hasMatch(iso)) {
+        iso = '${iso}Z';
+      }
+      final parsed = DateTime.tryParse(iso);
       if (parsed != null) return parsed.toUtc().millisecondsSinceEpoch;
     }
     return 0;
   }
+
+  /// Epoch-milliseconds helper for normalized server timestamps.
+  static int createdAtMs(Object? raw) => parseServerCreatedAt(raw);
 
   final Map<String, String> _deltaCursors = <String, String>{};
 

@@ -1,11 +1,32 @@
 // apps/client/lib/engines/transport/hybrid_transport_engine.dart
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show debugPrint;
+
 import '../../core/api/dio_client.dart';
 import '../../features/auth/models/user.dart';
 import '../../src/rust/core_service.dart';
 import 'chat_repository.dart';
+import 'dart_classical_crypto.dart';
 import 'transport_engine.dart';
+
+/// Memoized, idempotent native-bridge bootstrap shared process-wide.
+Future<bool>? _rustBridgeInitFuture;
+
+Future<bool> ensureRustBridgeInitialized() =>
+    _rustBridgeInitFuture ??= _initializeRustBridge();
+
+Future<bool> _initializeRustBridge() async {
+  try {
+    return await initCoreService();
+  } on Object catch (_) {
+    return false;
+  }
+}
+
+/// User-facing connectivity subtitle. Never echoes raw bridge/exception text.
+String headerStatusText({required bool online, String? error}) =>
+    online ? 'Online' : 'Offline · encrypted inbox';
 
 /// Hybrid transport: live iroh P2P first, offline hybrid-PQ Worker inbox
 /// fallback. Every failure is surfaced through a receipt/status event instead
@@ -16,12 +37,80 @@ class HybridTransportEngine implements TransportEngine {
     required this.core,
     required this.appDataDir,
     required this.fetchPeer,
-  });
+    DateTime Function()? clock,
+    Duration bridgeWarnBackoff = const Duration(minutes: 5),
+    Future<bool> Function()? bridgeInitializer,
+    bool Function()? coreReadyChecker,
+  })  : _clock = clock ?? DateTime.now,
+        _bridgeWarnBackoff = bridgeWarnBackoff,
+        _bridgeInitializer = bridgeInitializer,
+        _coreReadyChecker = coreReadyChecker;
 
   final DioClient client;
   final CoreService core;
   final Future<String> Function() appDataDir;
   final Future<User?> Function(String username) fetchPeer;
+  final DateTime Function() _clock;
+  final Duration _bridgeWarnBackoff;
+  final Future<bool> Function()? _bridgeInitializer;
+  final bool Function()? _coreReadyChecker;
+
+  DateTime? _lastBridgeWarningAt;
+  int _bridgeUnavailableWarningCount = 0;
+  int get bridgeUnavailableWarningCount => _bridgeUnavailableWarningCount;
+
+  Future<bool> _isBridgeAvailable() async {
+    if (_coreReadyChecker != null) {
+      try {
+        if (!_coreReadyChecker()) return false;
+      } on Object catch (_) {
+        return false;
+      }
+    }
+    if (_bridgeInitializer != null) {
+      try {
+        return await _bridgeInitializer();
+      } on Object catch (_) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void _warnBridgeUnavailable() {
+    final now = _clock();
+    final last = _lastBridgeWarningAt;
+    if (last != null && now.difference(last) < _bridgeWarnBackoff) return;
+    _lastBridgeWarningAt = now;
+    _bridgeUnavailableWarningCount++;
+    debugPrint(
+      '[gitchat:warn] gitchat_rust_core unavailable; using classical AEAD fallback',
+    );
+  }
+
+  Future<String> _encryptEnvelope({
+    required User? peer,
+    required String recipientPublicB64,
+    required String plaintext,
+  }) async {
+    if (await _isBridgeAvailable()) {
+      try {
+        return await core.encryptOfflinePayloadAsync(
+          recipientPublicB64,
+          peer?.mlkem768PublicKeyB64,
+          plaintext,
+        );
+      } on Object catch (_) {
+        // Fall through to the pure-Dart classical envelope if the native
+        // bridge is not actually callable yet.
+      }
+    }
+    _warnBridgeUnavailable();
+    return encryptClassicalEnvelope(
+      recipientPublicB64: recipientPublicB64,
+      plaintext: plaintext,
+    );
+  }
 
   final StreamController<TransportStatus> _status =
       StreamController<TransportStatus>.broadcast();
@@ -94,10 +183,10 @@ class HybridTransportEngine implements TransportEngine {
     }
 
     try {
-      final envelope = await core.encryptOfflinePayloadAsync(
-        xKey,
-        peer?.mlkem768PublicKeyB64,
-        content,
+      final envelope = await _encryptEnvelope(
+        peer: peer,
+        recipientPublicB64: xKey,
+        plaintext: content,
       );
       // Canonical DM endpoint: an existing recipient is stored 'sent'
       // and pushed over USER_HUB immediately (recipient_online).
@@ -217,7 +306,31 @@ class HybridTransportEngine implements TransportEngine {
     return (response.data?['removed'] as num?)?.toInt() ?? 0;
   }
 
-  /// Decrypt a fetched envelope using the local account's PQ identity.
-  Future<String> decryptMessage(String envelope) async =>
-      core.decryptOfflinePayloadAsync(await appDataDir(), envelope);
+  /// Decrypt a fetched envelope using the local account's PQ identity,
+  /// falling back to the local `identity.key` + classical v1 AEAD when the
+  /// Rust bridge is unavailable.
+  Future<String> decryptMessage(String envelope) async {
+    final dir = await appDataDir();
+    if (await _isBridgeAvailable()) {
+      try {
+        return await core.decryptOfflinePayloadAsync(dir, envelope);
+      } on Object catch (_) {
+        final seed = await loadLocalIdentitySecretSeed(dir);
+        if (seed == null) rethrow;
+        return decryptClassicalEnvelope(
+          localSecretSeed: seed,
+          envelopeJson: envelope,
+        );
+      }
+    }
+    _warnBridgeUnavailable();
+    final seed = await loadLocalIdentitySecretSeed(dir);
+    if (seed == null) {
+      throw StateError('gitchat_rust_core unavailable and no local identity');
+    }
+    return decryptClassicalEnvelope(
+      localSecretSeed: seed,
+      envelopeJson: envelope,
+    );
+  }
 }

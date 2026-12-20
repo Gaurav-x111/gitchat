@@ -12,6 +12,8 @@ import 'package:flutter/foundation.dart' show debugPrint, kReleaseMode;
 final RegExp _urlPattern = RegExp(r'https?://\S+');
 final RegExp _bearerPattern = RegExp(r'Bearer\s+\S+', caseSensitive: false);
 final RegExp _longTokenPattern = RegExp(r'\b[A-Za-z0-9_\-]{32,}\b');
+final RegExp _pathPattern =
+    RegExp(r'(^|\s)(/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+)');
 
 /// Strip URLs, bearer tokens, long secret-looking blobs, and stack-trace
 /// lines from [text]. Pure and unit-testable.
@@ -29,6 +31,7 @@ String sanitizeErrorText(String text) {
       .join(' ');
   out = out.replaceAllMapped(_bearerPattern, (_) => 'Bearer [redacted]');
   out = out.replaceAllMapped(_urlPattern, (_) => '[server]');
+  out = out.replaceAllMapped(_pathPattern, (m) => '${m.group(1)}[path]');
   out = out.replaceAllMapped(_longTokenPattern, (_) => '[redacted]');
   out = out.replaceAll(RegExp(r'\s+'), ' ').trim();
   if (out.length > 200) out = '${out.substring(0, 200)}…';

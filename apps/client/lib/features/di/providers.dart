@@ -36,6 +36,42 @@ final secureSessionStoreProvider = Provider<SecureSessionStore>((ref) {
 
 final appConfigProvider = Provider<AppConfig>((ref) => AppConfig.instance);
 
+/// Media item for post image display.
+class PostMediaItem {
+  const PostMediaItem({
+    required this.url,
+    this.caption,
+    this.type = 'image',
+    this.width,
+    this.height,
+  });
+  final String url;
+  final String? caption;
+  final String type;
+  final int? width;
+  final int? height;
+
+  factory PostMediaItem.fromJson(Map<String, dynamic> json) => PostMediaItem(
+        url: (json['url'] ??
+                json['media_url'] ??
+                json['image_url'] ??
+                '')
+            .toString(),
+        caption: (json['caption'] ?? json['alt'])?.toString(),
+        type: (json['type'] ?? json['media_type'] ?? 'image').toString(),
+        width: (json['width'] as num?)?.toInt(),
+        height: (json['height'] as num?)?.toInt(),
+      );
+
+  Map<String, dynamic> toJson() => {
+        'url': url,
+        if (caption != null) 'caption': caption,
+        'type': type,
+        if (width != null) 'width': width,
+        if (height != null) 'height': height,
+      };
+}
+
 /// Always overridden in `main()` with the pre-loaded instance.
 final sharedPreferencesProvider = Provider<SharedPreferences>((ref) {
   throw UnimplementedError(
@@ -592,6 +628,20 @@ class LinkMeta {
       };
 }
 
+List<PostMediaItem> _parsePostMedia(dynamic raw) {
+  if (raw is! List) return const <PostMediaItem>[];
+  final out = <PostMediaItem>[];
+  for (final entry in raw) {
+    if (entry is Map) {
+      final item = PostMediaItem.fromJson(entry.cast<String, dynamic>());
+      if (item.url.isNotEmpty) out.add(item);
+    } else if (entry is String && entry.isNotEmpty) {
+      out.add(PostMediaItem(url: entry));
+    }
+  }
+  return out;
+}
+
 class ExplorePost {
   const ExplorePost({
     required this.id,
@@ -601,6 +651,7 @@ class ExplorePost {
     this.authorId,
     this.imageUrl,
     this.gifUrl,
+    this.media = const <PostMediaItem>[],
     this.linkMeta,
     this.likesCount = 0,
     this.commentsCount = 0,
@@ -642,6 +693,7 @@ class ExplorePost {
   final DateTime createdAt;
   final String? imageUrl;
   final String? gifUrl;
+  final List<PostMediaItem> media;
   final LinkMeta? linkMeta;
   final int likesCount;
   final int commentsCount;
@@ -665,6 +717,7 @@ class ExplorePost {
             (mediaType == 'photo' ? mediaUrl : null),
         gifUrl: json['gif_url'] as String? ??
             (mediaType == 'gif' ? mediaUrl : null),
+        media: _parsePostMedia(json['media']),
         linkMeta: json['link_meta'] != null
             ? LinkMeta.fromJson(
                 (json['link_meta'] as Map).cast<String, dynamic>())
@@ -729,6 +782,7 @@ class ExplorePost {
         createdAt: createdAt,
         imageUrl: imageUrl,
         gifUrl: gifUrl,
+        media: media,
         linkMeta: linkMeta,
         likesCount: likesCount ?? this.likesCount,
         commentsCount: commentsCount ?? this.commentsCount,
@@ -744,6 +798,8 @@ class ExplorePost {
         'created_at': createdAt.toIso8601String(),
         if (imageUrl != null) 'image_url': imageUrl,
         if (gifUrl != null) 'gif_url': gifUrl,
+        if (media.isNotEmpty)
+          'media': media.map((m) => m.toJson()).toList(),
         if (linkMeta != null) 'link_meta': linkMeta!.toJson(),
         'likes_count': likesCount,
         'comments_count': commentsCount,

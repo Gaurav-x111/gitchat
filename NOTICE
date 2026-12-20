@@ -1,0 +1,11 @@
+GitChat
+=======
+
+Copyright (c) the GitChat authors.
+
+cc @Gaurav-x111
+
+This NOTICE file records project authorship/provenance for the GitChat
+codebase (Flutter client, Rust core, and Cloudflare Worker server).
+Attribution lives in source-level metadata (engine_meta modules and the
+Rust crate manifest) rather than in end-user interface surfaces.

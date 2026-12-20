@@ -18,6 +18,8 @@
 
 # Plugins that use reflection / annotation-driven registration.
 -keep class org.webrtc.** { *; }
+-keep class com.hiennv.flutter_callkit_incoming.** { *; }
+-keep class com.cloudwebrtc.webrtc.** { *; }
 -keep class com.google.firebase.** { *; }
 -keep class com.google.android.gms.** { *; }
 -keep class io.flutter.plugins.firebase.** { *; }

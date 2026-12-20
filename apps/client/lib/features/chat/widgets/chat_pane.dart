@@ -5,8 +5,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/deep_links/github_deep_links.dart';
 import '../../../core/theme/app_spacing.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/utils/chat_links.dart';
 import '../../../core/utils/local_media.dart';
 import '../../../core/utils/pq_fingerprint.dart';
 import '../../../core/widgets/edit_text_dialog.dart';
@@ -15,14 +17,19 @@ import '../../../core/widgets/local_media_image.dart';
 import '../../../core/widgets/message_body.dart';
 import '../../../core/widgets/suggestion_field.dart';
 import '../../../data/database/app_database.dart';
+import '../../../engines/transport/hybrid_transport_engine.dart'
+    show headerStatusText;
 import '../../../features/auth/models/user.dart';
 import '../../di/message_providers.dart';
 import '../../di/providers.dart';
+import '../../group_chat/screens/group_camera_screen.dart';
+import '../../group_chat/widgets/group_gif_picker.dart';
 import '../../di/pq_providers.dart';
 import '../../profile/widgets/chat_status_sheet.dart';
 import '../../profile/widgets/user_profile_sheet.dart';
 import '../chat_prefs.dart';
 import 'chat_media_sheet.dart';
+import 'link_preview_card.dart';
 
 /// Shared chat surface used by the standalone route and desktop master-detail
 /// pane. Messages and delivery state come from the Drift-backed repository.
@@ -132,12 +139,21 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     final media = _pendingMedia;
     if (text.isEmpty && media == null) return;
     final content = media == null ? text : '$text\n${media.dataUri}';
+    final reply = _replyTo;
+    // Clear the composer immediately so the field never keeps stale text
+    // while the send/flush is in flight (even if the transport fails).
+    _controller.clear();
+    if (mounted) {
+      setState(() {
+        _pendingMedia = null;
+        _replyTo = null;
+      });
+    }
     final repo = ref.read(chatRepositoryProvider).valueOrNull;
     if (repo == null) {
       _error('Sign in before sending messages');
       return;
     }
-    final reply = _replyTo;
     try {
       await repo.send(
         recipientUsername: widget.username,
@@ -150,8 +166,6 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                 : widget.username,
         replyToSnippet: reply == null ? null : _snippetOf(reply.content),
       );
-      _controller.clear();
-      if (reply != null && mounted) setState(() => _replyTo = null);
     } on Object catch (e) {
       _error('Could not queue message: $e');
     }
@@ -199,6 +213,103 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
       setState(() => _pendingMedia = media);
     } on Object catch (e) {
       _error(e.toString());
+    }
+  }
+
+  void _openCamera() {
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => const GroupCameraScreen(),
+    ));
+  }
+
+  Future<void> _openAttachmentSheet() async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.photo_camera_outlined),
+              title: const Text('Camera'),
+              onTap: () => Navigator.of(sheetContext).pop('camera'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('Gallery'),
+              onTap: () => Navigator.of(sheetContext).pop('gallery'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.gif_box_outlined),
+              title: const Text('GIF'),
+              onTap: () => Navigator.of(sheetContext).pop('gif'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.attach_file_outlined),
+              title: const Text('File'),
+              onTap: () => Navigator.of(sheetContext).pop('file'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted) return;
+    switch (choice) {
+      case 'camera':
+        _openCamera();
+      case 'gallery':
+        await _pickMedia();
+      case 'gif':
+        await _pickGifFromServer();
+      case 'file':
+        _error('File attachment is not available yet.');
+    }
+  }
+
+  Future<void> _pickGifFromServer() async {
+    try {
+      final response = await ref.read(dioClientProvider).get<dynamic>(
+            '/gifs/search',
+            queryParameters: const {'q': ''},
+          );
+      final data = response.data;
+      final enabled = data is Map && data['enabled'] == true;
+      if (!enabled) {
+        _error('GIF provider is not configured on this server.');
+        return;
+      }
+      if (!mounted) return;
+      final picked = await showGroupGifPickerSheet(
+        context,
+        gifSearchEnabled: true,
+        gifSearcher: (query) async {
+          final res = await ref.read(dioClientProvider).get<dynamic>(
+                '/gifs/search',
+                queryParameters: {'q': query},
+              );
+          final map = res.data;
+          if (map is Map && map['items'] is List) {
+            return (map['items'] as List)
+                .whereType<Map>()
+                .map((e) => (e['url'] ?? '').toString())
+                .where((e) => e.isNotEmpty)
+                .toList();
+          }
+          return const <String>[];
+        },
+      );
+      if (picked?.url != null && picked!.url!.isNotEmpty && mounted) {
+        setState(() {
+          _pendingMedia = null;
+          _controller.text = _controller.text.isEmpty
+              ? picked.url!
+              : '${_controller.text.trim()} ${picked.url!}';
+        });
+      }
+    } on Object catch (_) {
+      _error('GIF provider is not configured on this server.');
     }
   }
 
@@ -290,6 +401,55 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     );
   }
 
+  static final RegExp _mediaUriPattern =
+      RegExp(r'data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]+');
+
+  bool _isCaptionlessMedia(String content) {
+    if (!_mediaUriPattern.hasMatch(content)) return false;
+    return content.replaceAll(_mediaUriPattern, '').trim().isEmpty;
+  }
+
+  String? _replyThumbnail(DbMessage message) {
+    final target = message.replyToClientId;
+    if (target == null || target.isEmpty) return null;
+    final all = ref
+            .read(conversationMessagesProvider(widget.username))
+            .valueOrNull ??
+        const <DbMessage>[];
+    for (final m in all) {
+      if (m.clientMessageId == target || _visibleId(m) == target) {
+        final media = _mediaUriPattern.firstMatch(m.content);
+        if (media != null) return media.group(0);
+        final urls = findChatUrls(m.content);
+        if (urls.isNotEmpty) return urls.first.url;
+      }
+    }
+    return null;
+  }
+
+  static String? _firstNonGitHubUrl(String content) {
+    for (final match in findChatUrls(content)) {
+      if (parseGitHubUrl(match.url) == null) return match.url;
+    }
+    return null;
+  }
+
+  static DateTime _messageDateTime(int raw) {
+    if (raw > 100000000000000) {
+      return DateTime.fromMicrosecondsSinceEpoch(raw);
+    }
+    if (raw > 100000000000) return DateTime.fromMillisecondsSinceEpoch(raw);
+    return DateTime.fromMicrosecondsSinceEpoch(raw);
+  }
+
+  static String _formatMessageTime(int raw) {
+    final dt = _messageDateTime(raw).toLocal();
+    final hour12 = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
+    final minute = dt.minute.toString().padLeft(2, '0');
+    final suffix = dt.hour < 12 ? 'am' : 'pm';
+    return '$hour12:$minute $suffix';
+  }
+
   Widget _bubble(
     BuildContext context,
     AppColors c,
@@ -307,6 +467,64 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                 ? c.textSecondary
                 : c.statusOnline;
     final isPinned = prefs.pinnedMessageId == message.clientMessageId;
+    final mediaOnly = _isCaptionlessMedia(message.content);
+    final timeText = _formatMessageTime(message.createdAt);
+    final mediaMatch = _mediaUriPattern.firstMatch(message.content);
+    final replyThumb = _replyThumbnail(message);
+    final previewUrl = _firstNonGitHubUrl(message.content);
+    final hasPreview = previewUrl != null &&
+        ref.watch(linkPreviewProvider(previewUrl)).valueOrNull != null;
+
+    Widget metaRow() => Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (mine) ...[
+              if (status == 'sent' || status == 'delivered')
+                Text(
+                  status == 'delivered' ? '✓✓' : '✓',
+                  style: TextStyle(fontSize: 11, color: color),
+                )
+              else
+                Icon(
+                  status == 'failed'
+                      ? Icons.error_outline
+                      : status == 'queued'
+                          ? Icons.schedule
+                          : Icons.check,
+                  size: 12,
+                  color: color,
+                ),
+              const SizedBox(width: 4),
+              Flexible(
+                child: Text(
+                  status == 'failed'
+                      ? 'Failed · tap to retry'
+                      : status == 'queued'
+                          ? 'Queued until @${message.peerUsername ?? widget.username} signs in'
+                          : status == 'sending'
+                              ? 'Sending…'
+                              : status == 'sent'
+                                  ? 'Sent · awaiting delivery'
+                                  : 'Delivered',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 10, color: color),
+                ),
+              ),
+              if (message.editedAt != null) ...[
+                const SizedBox(width: 4),
+                Text('edited',
+                    style: TextStyle(fontSize: 10, color: c.textSecondary)),
+              ],
+              const SizedBox(width: 6),
+            ],
+            Text(
+              timeText,
+              style: TextStyle(fontSize: 10, color: c.textSecondary),
+            ),
+          ],
+        );
+
     return Align(
       key: _keyFor(message.clientMessageId),
       alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
@@ -322,9 +540,12 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
               : null,
           child: Container(
             // Consecutive same-sender lines stack tight (3dp); a turn
-            // change breathes (12dp).
+            // change breathes (12dp). Captionless media uses a tight 3dp
+            // frame with the timestamp overlaid on the image.
             margin: EdgeInsets.only(bottom: tight ? 3 : 12),
-            padding: const EdgeInsets.all(AppSpacing.md),
+            padding: mediaOnly
+                ? const EdgeInsets.all(3)
+                : const EdgeInsets.all(AppSpacing.md),
             decoration: BoxDecoration(
               color: mine
                   ? Color.lerp(c.bgElevated, prefs.theme.accent, 0.22)
@@ -337,110 +558,123 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                 width: isPinned ? 2 : 1,
               ),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (message.replyToSnippet != null &&
-                    message.replyToSnippet!.isNotEmpty) ...[
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: AppSpacing.sm,
-                      vertical: AppSpacing.xs,
-                    ),
-                    decoration: BoxDecoration(
-                      color: c.bgElevated,
-                      borderRadius:
-                          BorderRadius.circular(AppSpacing.xs),
-                      border: Border(
-                        left: BorderSide(
-                          color: prefs.theme.accent,
-                          width: 3,
+            child: mediaOnly
+                ? Stack(
+                    children: [
+                      ClipRRect(
+                        borderRadius:
+                            BorderRadius.circular(AppSpacing.inputRadius),
+                        child: LocalMediaImage(
+                          source: mediaMatch?.group(0) ?? message.content,
+                          width: 220,
+                          height: 180,
+                          fit: BoxFit.contain,
                         ),
                       ),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          message.replyToSender ?? '',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            color: prefs.theme.accent,
+                      Positioned(
+                        right: 6,
+                        bottom: 6,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 5, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: Colors.black54,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            timeText,
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 10),
                           ),
                         ),
-                        Text(
-                          message.replyToSnippet!,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: c.textSecondary,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: AppSpacing.xs),
-                ],
-                MessageBody(content: message.content, color: c.textPrimary),
-                if (message.editedAt != null && !mine) ...[
-                  const SizedBox(height: 2),
-                  Text('edited',
-                      style:
-                          TextStyle(fontSize: 10, color: c.textSecondary)),
-                ],
-                if (mine) ...[
-                  const SizedBox(height: 4),
-                  Row(
+                      ),
+                    ],
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      if (status == 'sent' || status == 'delivered')
-                        Text(
-                          status == 'delivered' ? '✓✓' : '✓',
-                          style: TextStyle(fontSize: 11, color: color),
-                        )
-                      else
-                        Icon(
-                          status == 'failed'
-                              ? Icons.error_outline
-                              : status == 'queued'
-                                  ? Icons.schedule
-                                  : Icons.check,
-                          size: 12,
-                          color: color,
+                      if (message.replyToSnippet != null &&
+                          message.replyToSnippet!.isNotEmpty) ...[
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: AppSpacing.sm,
+                            vertical: AppSpacing.xs,
+                          ),
+                          decoration: BoxDecoration(
+                            color: c.bgElevated,
+                            borderRadius:
+                                BorderRadius.circular(AppSpacing.xs),
+                            border: Border(
+                              left: BorderSide(
+                                color: prefs.theme.accent,
+                                width: 3,
+                              ),
+                            ),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              if (replyThumb != null)
+                                Padding(
+                                  padding: const EdgeInsets.only(right: 6),
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(4),
+                                    child: LocalMediaImage(
+                                      source: replyThumb,
+                                      width: 40,
+                                      height: 40,
+                                    ),
+                                  ),
+                                ),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      message.replyToSender ?? '',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: prefs.theme.accent,
+                                      ),
+                                    ),
+                                    Text(
+                                      message.replyToSnippet!,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: c.textSecondary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                      const SizedBox(width: 4),
-                      Flexible(
-                        child: Text(
-                          status == 'failed'
-                              ? 'Failed · tap to retry'
-                              : status == 'queued'
-                                  ? 'Queued until @${message.peerUsername ?? widget.username} signs in'
-                                  : status == 'sending'
-                                      ? 'Sending…'
-                                      : status == 'sent'
-                                          ? 'Sent · awaiting delivery'
-                                          : 'Delivered',
-                          maxLines: 2,
-                          style: TextStyle(fontSize: 10, color: color),
-                        ),
-                      ),
-                      if (message.editedAt != null) ...[
-                        const SizedBox(width: 4),
+                        const SizedBox(height: AppSpacing.xs),
+                      ],
+                      MessageBody(
+                          content: message.content, color: c.textPrimary),
+                      if (hasPreview) ...[
+                        const SizedBox(height: AppSpacing.sm),
+                        LinkPreviewCard(url: previewUrl),
+                      ],
+                      if (message.editedAt != null && !mine) ...[
+                        const SizedBox(height: 2),
                         Text('edited',
                             style: TextStyle(
                                 fontSize: 10, color: c.textSecondary)),
                       ],
+                      const SizedBox(height: 4),
+                      metaRow(),
                     ],
                   ),
-                ],
-              ],
-            ),
           ),
         ),
       ),
@@ -507,9 +741,7 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                       const SizedBox(width: 6),
                       Flexible(
                         child: Text(
-                          online
-                              ? 'Online'
-                              : error ?? 'Offline · encrypted inbox',
+                          headerStatusText(online: online, error: error),
                           overflow: TextOverflow.ellipsis,
                           style: Theme.of(context).textTheme.bodySmall,
                         ),
@@ -869,12 +1101,16 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
               color: color,
             ),
             const SizedBox(width: 4),
-            Text(
-              pq ? 'PQ Encrypted (ML-KEM-768)' : 'Classical E2E',
-              style: TextStyle(
-                fontSize: 10,
-                fontWeight: FontWeight.w600,
-                color: color,
+            Flexible(
+              child: Text(
+                pq ? 'PQ Encrypted (ML-KEM-768)' : 'Classical E2E',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10,
+                  fontWeight: FontWeight.w600,
+                  color: color,
+                ),
               ),
             ),
           ],
@@ -938,7 +1174,7 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
   }
 
   Widget _emptyConversation(BuildContext context, AppColors c) => Center(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(AppSpacing.xl),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -956,6 +1192,30 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                 'otherwise they are PQ-encrypted into the inbox.',
                 textAlign: TextAlign.center,
                 style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: AppSpacing.md),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                    horizontal: AppSpacing.sm, vertical: 4),
+                decoration: BoxDecoration(
+                  color: c.bgElevated,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: c.borderSubtle),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.lock_outline, size: 12, color: c.statusOnline),
+                    const SizedBox(width: 4),
+                    Flexible(
+                      child: Text(
+                        'End-to-end encrypted · always private',
+                        textAlign: TextAlign.center,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
@@ -1067,9 +1327,15 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
                 IconButton.filledTonal(
-                  tooltip: 'Attach local image or GIF',
+                  tooltip: 'Attach image, GIF, or file',
                   icon: const Icon(Icons.attach_file, size: 18),
-                  onPressed: _pickMedia,
+                  onPressed: _openAttachmentSheet,
+                ),
+                const SizedBox(width: AppSpacing.xs),
+                IconButton.filledTonal(
+                  tooltip: 'Camera',
+                  icon: const Icon(Icons.camera_alt_outlined, size: 18),
+                  onPressed: _openCamera,
                 ),
                 const SizedBox(width: AppSpacing.xs),
                 Expanded(

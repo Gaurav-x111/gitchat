@@ -5,7 +5,9 @@
   "vars": {
     "D1_BINDING": "GITCHAT_D1",
     "MOCK_MODE": "false",
-    "GITHUB_CLIENT_ID": "Ov23liJJuxiNyEPOzard"
+    "GITHUB_CLIENT_ID": "Ov23liJJuxiNyEPOzard",
+    "TURN_PROVIDER": "stun",
+    "GIF_PROVIDER": "none"
   },
   "d1_databases": [
     {
