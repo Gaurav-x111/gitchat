@@ -11,7 +11,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/api/dio_client.dart';
 import '../../core/config/app_config.dart';
 import '../../core/network/doh_resolver.dart';
-import '../../core/security/runtime_integrity_service.dart' show applySecureFlag;
+import '../../core/security/runtime_integrity_service.dart'
+    show applySecureFlag;
 import '../../core/security/secure_session_store.dart';
 
 import '../../core/notifications/push_notification_service.dart'
@@ -21,8 +22,7 @@ import '../../core/utils/github_avatar_url.dart';
 import '../auth/auth_service.dart';
 import '../auth/models/user.dart';
 
-export '../../core/security/secure_session_store.dart'
-    show SecureSessionStore;
+export '../../core/security/secure_session_store.dart' show SecureSessionStore;
 
 /// Hardware-backed (Android Keystore) session-token store. Overridden
 /// in main() with a preloaded+migrated instance.
@@ -52,10 +52,7 @@ class PostMediaItem {
   final int? height;
 
   factory PostMediaItem.fromJson(Map<String, dynamic> json) => PostMediaItem(
-        url: (json['url'] ??
-                json['media_url'] ??
-                json['image_url'] ??
-                '')
+        url: (json['url'] ?? json['media_url'] ?? json['image_url'] ?? '')
             .toString(),
         caption: (json['caption'] ?? json['alt'])?.toString(),
         type: (json['type'] ?? json['media_type'] ?? 'image').toString(),
@@ -146,7 +143,10 @@ final githubAccessTokenProvider = Provider<String?>((ref) {
   // Keystore-backed copy wins; plaintext prefs is the legacy fallback.
   final store = ref.watch(secureSessionStoreProvider);
   // Hydrated OAuth token (from GET /auth/me) wins; manual PAT is fallback.
-  for (final key in const <String>['github_access_token', 'github_backup_token']) {
+  for (final key in const <String>[
+    'github_access_token',
+    'github_backup_token'
+  ]) {
     final secure = store.cached(key)?.trim();
     if (secure != null && secure.isNotEmpty) return secure;
     final value = prefs.getString(key)?.trim();
@@ -184,7 +184,8 @@ final githubApiDioProvider = Provider<Dio>((ref) {
             'github_access_token',
             'github_backup_token',
           ]) {
-            final secure = ref.read(secureSessionStoreProvider).cached(key)?.trim();
+            final secure =
+                ref.read(secureSessionStoreProvider).cached(key)?.trim();
             if (secure != null && secure.isNotEmpty) {
               token = secure;
               break;
@@ -355,8 +356,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
   Future<void> _hydrateGitHubToken() async {
     try {
       final response = await _client.get<Map<String, dynamic>>('/auth/me');
-      final token =
-          (response.data?['github_access_token'] as String?)?.trim();
+      final token = (response.data?['github_access_token'] as String?)?.trim();
       if (token != null && token.isNotEmpty) {
         await _secureStore.set('github_access_token', token);
         await _prefs.setString('github_access_token', token);
@@ -689,6 +689,7 @@ class ExplorePost {
     }
     return false;
   }
+
   final String content;
   final DateTime createdAt;
   final String? imageUrl;
@@ -706,46 +707,46 @@ class ExplorePost {
         (json['image_url'] as String?) ??
         (json['gif_url'] as String?);
     return ExplorePost(
-        id: json['id'] as String? ?? '',
-        authorId: (json['author_id'] ?? json['authorId'])?.toString(),
-        authorUsername: json['author_username'] as String? ??
-            json['authorUsername'] as String? ??
-            json['username'] as String? ??
-            '',
-        content: json['content'] as String? ?? json['body'] as String? ?? '',
-        imageUrl: json['image_url'] as String? ??
-            (mediaType == 'photo' ? mediaUrl : null),
-        gifUrl: json['gif_url'] as String? ??
-            (mediaType == 'gif' ? mediaUrl : null),
-        media: _parsePostMedia(json['media']),
-        linkMeta: json['link_meta'] != null
-            ? LinkMeta.fromJson(
-                (json['link_meta'] as Map).cast<String, dynamic>())
-            : json['link_json'] is Map
-                ? LinkMeta.fromJson(
-                    (json['link_json'] as Map).cast<String, dynamic>())
-                : (json['link_url'] is String &&
-                        (json['link_url'] as String).isNotEmpty)
-                    ? LinkMeta(
-                        url: json['link_url'] as String,
-                        title: json['link_url'] as String,
-                      )
-                    : null,
-        likesCount: _asInt(
-            json['likes_count'] ?? json['like_count'] ?? json['likesCount']),
-        commentsCount: _asInt(json['comments_count'] ??
-            json['comment_count'] ??
-            json['commentsCount']),
-        isLiked: (json['is_liked'] ??
-            json['liked_by_me'] ??
-            json['likedByMe'] ??
-            json['liked']) ==
-            true,
-        savedByMe: (json['saved_by_me'] ?? json['savedByMe']) == true,
-        createdAt: _parseCreatedAt(
-          json['created_at'] ?? json['createdAt'] ?? json['createdAt'],
-        ),
-      );
+      id: json['id'] as String? ?? '',
+      authorId: (json['author_id'] ?? json['authorId'])?.toString(),
+      authorUsername: json['author_username'] as String? ??
+          json['authorUsername'] as String? ??
+          json['username'] as String? ??
+          '',
+      content: json['content'] as String? ?? json['body'] as String? ?? '',
+      imageUrl: json['image_url'] as String? ??
+          (mediaType == 'photo' ? mediaUrl : null),
+      gifUrl:
+          json['gif_url'] as String? ?? (mediaType == 'gif' ? mediaUrl : null),
+      media: _parsePostMedia(json['media']),
+      linkMeta: json['link_meta'] != null
+          ? LinkMeta.fromJson(
+              (json['link_meta'] as Map).cast<String, dynamic>())
+          : json['link_json'] is Map
+              ? LinkMeta.fromJson(
+                  (json['link_json'] as Map).cast<String, dynamic>())
+              : (json['link_url'] is String &&
+                      (json['link_url'] as String).isNotEmpty)
+                  ? LinkMeta(
+                      url: json['link_url'] as String,
+                      title: json['link_url'] as String,
+                    )
+                  : null,
+      likesCount: _asInt(
+          json['likes_count'] ?? json['like_count'] ?? json['likesCount']),
+      commentsCount: _asInt(json['comments_count'] ??
+          json['comment_count'] ??
+          json['commentsCount']),
+      isLiked: (json['is_liked'] ??
+              json['liked_by_me'] ??
+              json['likedByMe'] ??
+              json['liked']) ==
+          true,
+      savedByMe: (json['saved_by_me'] ?? json['savedByMe']) == true,
+      createdAt: _parseCreatedAt(
+        json['created_at'] ?? json['createdAt'] ?? json['createdAt'],
+      ),
+    );
   }
 
   static DateTime _parseCreatedAt(dynamic value) {
@@ -798,8 +799,7 @@ class ExplorePost {
         'created_at': createdAt.toIso8601String(),
         if (imageUrl != null) 'image_url': imageUrl,
         if (gifUrl != null) 'gif_url': gifUrl,
-        if (media.isNotEmpty)
-          'media': media.map((m) => m.toJson()).toList(),
+        if (media.isNotEmpty) 'media': media.map((m) => m.toJson()).toList(),
         if (linkMeta != null) 'link_meta': linkMeta!.toJson(),
         'likes_count': likesCount,
         'comments_count': commentsCount,
@@ -853,8 +853,8 @@ class PostComment {
       mediaUrl: (json['media_url'] ?? json['mediaUrl']) as String?,
       mediaType: rawType == 'photo' ? 'image' : rawType,
       mediaName: (json['media_name'] ?? json['mediaName']) as String?,
-      createdAt: ExplorePost._parseCreatedAt(
-          json['created_at'] ?? json['createdAt']),
+      createdAt:
+          ExplorePost._parseCreatedAt(json['created_at'] ?? json['createdAt']),
     );
   }
 }
@@ -910,8 +910,7 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
   // posts on frame 1 with no spinner, then refresh silently.
   ExploreFeedNotifier(this._client, this._ref)
       : super(ExploreFeedState(
-          posts: _mergePosts(
-              _readPosts(_ref.read(sharedPreferencesProvider))),
+          posts: _mergePosts(_readPosts(_ref.read(sharedPreferencesProvider))),
         )) {
     fetchFeed();
   }
@@ -1089,7 +1088,9 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
         '/explore/posts/$postId/like',
         data: {'username': _username, 'liked': liked},
       );
-      final count = ((response.data?['likes_count'] ?? response.data?['like_count']) as num?)?.toInt();
+      final count = ((response.data?['likes_count'] ??
+              response.data?['like_count']) as num?)
+          ?.toInt();
       state = state.copyWith(
         posts: [
           for (final p in state.posts)
@@ -1160,8 +1161,7 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
           'author_username': _username,
           'body': content,
           if (mediaUrl != null && mediaUrl.isNotEmpty) 'mediaUrl': mediaUrl,
-          if (mediaUrl != null && mediaUrl.isNotEmpty)
-            'media_url': mediaUrl,
+          if (mediaUrl != null && mediaUrl.isNotEmpty) 'media_url': mediaUrl,
           if (mediaType != null) 'mediaType': mediaType,
           if (mediaType != null) 'media_type': mediaType,
           if (mediaName != null) 'mediaName': mediaName,
@@ -1172,9 +1172,9 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
       final created = rawComment is Map
           ? PostComment.fromJson(rawComment.cast<String, dynamic>())
           : null;
-      final serverCount =
-          ((response.data?['comments_count'] ?? response.data?['comment_count'])
-              as num?)?.toInt();
+      final serverCount = ((response.data?['comments_count'] ??
+              response.data?['comment_count']) as num?)
+          ?.toInt();
       state = state.copyWith(
         posts: [
           for (final p in state.posts)
@@ -1242,7 +1242,9 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
 
   Future<void> _persistSavedIds() async {
     final ids = state.posts.where((p) => p.savedByMe).map((p) => p.id).toList();
-    await _ref.read(sharedPreferencesProvider).setString(_savedIdsKey, jsonEncode(ids));
+    await _ref
+        .read(sharedPreferencesProvider)
+        .setString(_savedIdsKey, jsonEncode(ids));
   }
 
   /// Bookmark toggle: optimistic local flip (persisted via the post
@@ -1285,8 +1287,9 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
       final response = await _client.delete<Map<String, dynamic>>(
         '/explore/posts/$postId/comments/$commentId',
       );
-      final serverCount =
-          ((response.data?['comments_count'] ?? response.data?['comment_count']) as num?)?.toInt();
+      final serverCount = ((response.data?['comments_count'] ??
+              response.data?['comment_count']) as num?)
+          ?.toInt();
       state = state.copyWith(posts: [
         for (final p in state.posts)
           p.id == postId
@@ -1365,7 +1368,8 @@ class PostLike {
         login: json['login']?.toString() ?? json['username']?.toString() ?? '',
         name: json['name']?.toString() ?? '',
         avatarUrl: json['avatar_url']?.toString(),
-        createdAt: ExplorePost._parseCreatedAt(json['created_at'] ?? json['createdAt']),
+        createdAt: ExplorePost._parseCreatedAt(
+            json['created_at'] ?? json['createdAt']),
       );
 }
 
@@ -1405,6 +1409,58 @@ final postDetailProvider =
   final raw = (response.data?['post'] as Map?)?.cast<String, dynamic>();
   return raw == null ? null : ExplorePost.fromJson(raw);
 });
+
+/// Post + focus-comment context for notification deep links, fetched from
+/// `GET /posts/:postId/context?commentId=`. Either side may be absent when
+/// the post/comment was deleted ([unavailable] is then true).
+class PostContextData {
+  const PostContextData({this.unavailable = false, this.post, this.comment});
+
+  final bool unavailable;
+  final ExplorePost? post;
+  final PostComment? comment;
+
+  factory PostContextData.fromJson(Map<String, dynamic> json) {
+    final rawPost = json['post'] ?? json['postData'];
+    final rawComment = json['comment'] ?? json['commentData'];
+    return PostContextData(
+      unavailable: json['unavailable'] == true ||
+          json['unavailable'] == 1 ||
+          rawPost == null ||
+          rawComment == null,
+      post: rawPost is Map
+          ? ExplorePost.fromJson(rawPost.cast<String, dynamic>())
+          : null,
+      comment: rawComment is Map
+          ? PostComment.fromJson(rawComment.cast<String, dynamic>())
+          : null,
+    );
+  }
+}
+
+/// Fetches `/posts/:postId/context?commentId=` for notification deep
+/// links. Returns `null` on 404/403 (deleted/forbidden) instead of
+/// throwing, so callers can show the unavailable banner cleanly.
+Future<PostContextData?> fetchPostContext(
+  DioClient client,
+  String postId,
+  String commentId,
+) async {
+  try {
+    final response = await client.get<Map<String, dynamic>>(
+      '/posts/${Uri.encodeComponent(postId)}/context',
+      queryParameters: {'commentId': commentId},
+    );
+    final raw = response.data;
+    return raw == null ? null : PostContextData.fromJson(raw);
+  } on DioException catch (e) {
+    final status = e.response?.statusCode;
+    if (status == 404 || status == 403) {
+      return const PostContextData(unavailable: true);
+    }
+    rethrow;
+  }
+}
 
 // ── Messages: D1 inbox, groups and GitHub following ─────────────────────
 
@@ -1456,10 +1512,14 @@ List<String> _previewLinesFromJson(Map<String, dynamic> json) {
   final recent = json['recent_messages'] ?? json['preview_lines'];
   if (recent is List) {
     final lines = recent
-        .map((e) => e is Map ? _asString(e['ciphertext'] ?? e['text'] ?? e['body']) : _asString(e))
+        .map((e) => e is Map
+            ? _asString(e['ciphertext'] ?? e['text'] ?? e['body'])
+            : _asString(e))
         .where((s) => s.isNotEmpty)
         .toList();
-    if (lines.isNotEmpty) return lines.length <= 3 ? lines : lines.sublist(lines.length - 3);
+    if (lines.isNotEmpty) {
+      return lines.length <= 3 ? lines : lines.sublist(lines.length - 3);
+    }
   }
   final last = _asString(json['last_message'] ?? json['lastMessage']);
   return last.isEmpty ? const <String>[] : <String>[last];
@@ -1533,9 +1593,8 @@ class GithubRepo {
   final int watchersCount;
   final String homepage;
 
-  String get owner => fullName.contains('/')
-      ? fullName.split('/').first
-      : fullName;
+  String get owner =>
+      fullName.contains('/') ? fullName.split('/').first : fullName;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
         'name': name,
@@ -1570,8 +1629,9 @@ class GithubRepo {
           ? (json['owner'] as Map)['avatar_url']
           : json['owner_avatar_url']),
       openIssuesCount: _asInt(json['open_issues_count'] ?? json['open_issues']),
-      watchersCount: _asInt(
-          json['subscribers_count'] ?? json['watchers_count'] ?? json['watchers']),
+      watchersCount: _asInt(json['subscribers_count'] ??
+          json['watchers_count'] ??
+          json['watchers']),
       homepage: _asString(json['homepage']),
     );
   }
@@ -2206,12 +2266,11 @@ Future<String?> _fetchRawReadme(String encodedPath, String? token,
 
 /// README via the Worker proxy (caller's stored token) first, then the
 /// direct api.github.com raw call with the hydrated OAuth/PAT token.
-Future<String?> _fetchReadmeViaWorker(
-    DioClient client, String workerPath,
+Future<String?> _fetchReadmeViaWorker(DioClient client, String workerPath,
     {Map<String, dynamic>? queryParameters}) async {
   try {
-    final response = await client.get<dynamic>(workerPath,
-        queryParameters: queryParameters);
+    final response =
+        await client.get<dynamic>(workerPath, queryParameters: queryParameters);
     final data = response.data;
     if (data is Map && data['content'] is String) {
       final content = data['content'] as String;

@@ -57,11 +57,23 @@ class PostDetailPage extends ConsumerStatefulWidget {
   const PostDetailPage({
     required this.postId,
     required this.authorUsername,
+    this.initialCommentId,
+    this.highlightPost = false,
+    this.contextData,
     super.key,
   });
 
   final String postId;
   final String authorUsername;
+
+  /// Notification deep link: scroll to and pulse this comment on load.
+  final String? initialCommentId;
+
+  /// Notification deep link: pulse the post card on open (~1.5s fade).
+  final bool highlightPost;
+
+  /// Pre-fetched `/posts/:id/context` payload from the navigator.
+  final PostContextData? contextData;
 
   @override
   ConsumerState<PostDetailPage> createState() => _PostDetailPageState();
@@ -77,8 +89,67 @@ class _PostDetailPageState extends ConsumerState<PostDetailPage> {
   /// refetched list by id) so a slow refresh never hides what was posted.
   final List<PostComment> _pendingComments = [];
 
+  final Map<String, GlobalKey> _commentKeys = <String, GlobalKey>{};
+  Timer? _postHighlightTimer;
+  Timer? _commentHighlightTimer;
+  bool _postHighlight = false;
+  String? _highlightCommentId;
+  bool _focusScheduled = false;
+
+  String? get _targetCommentId =>
+      widget.initialCommentId ?? widget.contextData?.comment?.id;
+
+  bool get _contextUnavailable {
+    final data = widget.contextData;
+    if (data == null) return false;
+    return data.unavailable || data.comment == null;
+  }
+
+  GlobalKey _commentKey(String commentId) =>
+      _commentKeys.putIfAbsent(commentId, GlobalKey.new);
+
+  @override
+  void initState() {
+    super.initState();
+    _postHighlight = widget.highlightPost;
+    if (_postHighlight) {
+      _postHighlightTimer = Timer(const Duration(milliseconds: 1500), () {
+        if (mounted) setState(() => _postHighlight = false);
+      });
+    }
+  }
+
+  /// Scrolls the deep-linked comment into view and pulses it briefly.
+  /// The (flat) comment list renders every comment, so a nested reply
+  /// target is always present once [comments] has loaded.
+  void _scheduleFocusVisibility(List<PostComment> comments) {
+    final targetId = _targetCommentId;
+    if (targetId == null || targetId.isEmpty || _focusScheduled) return;
+    if (!comments.any((c) => c.id == targetId)) return;
+    _focusScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final ctx = _commentKeys[targetId]?.currentContext;
+      if (ctx != null) {
+        unawaited(Scrollable.ensureVisible(
+          ctx,
+          duration: const Duration(milliseconds: 400),
+          curve: Curves.easeOut,
+          alignment: 0.25,
+        ));
+      }
+      setState(() => _highlightCommentId = targetId);
+      _commentHighlightTimer?.cancel();
+      _commentHighlightTimer = Timer(const Duration(milliseconds: 1500), () {
+        if (mounted) setState(() => _highlightCommentId = null);
+      });
+    });
+  }
+
   @override
   void dispose() {
+    _postHighlightTimer?.cancel();
+    _commentHighlightTimer?.cancel();
     _comment.dispose();
     _scrollController.dispose();
     super.dispose();
@@ -263,33 +334,32 @@ class _PostDetailPageState extends ConsumerState<PostDetailPage> {
           final mime = uri.startsWith('data:')
               ? uri.substring(5, uri.indexOf(';'))
               : 'image/jpeg';
-          final b64 = uri.contains(',') ? uri.substring(uri.indexOf(',') + 1) : uri;
-          mediaUrl = await ref
-              .read(exploreFeedNotifierProvider.notifier)
-              .uploadMedia(
-                dataBase64: b64,
-                contentType: mime,
-                fileName: attachment.name,
-              );
+          final b64 =
+              uri.contains(',') ? uri.substring(uri.indexOf(',') + 1) : uri;
+          mediaUrl =
+              await ref.read(exploreFeedNotifierProvider.notifier).uploadMedia(
+                    dataBase64: b64,
+                    contentType: mime,
+                    fileName: attachment.name,
+                  );
         } else if (attachment.fileBase64 != null) {
-          mediaUrl = await ref
-              .read(exploreFeedNotifierProvider.notifier)
-              .uploadMedia(
-                dataBase64: attachment.fileBase64!,
-                contentType: attachment.contentType ?? 'application/octet-stream',
-                fileName: attachment.name,
-              );
+          mediaUrl =
+              await ref.read(exploreFeedNotifierProvider.notifier).uploadMedia(
+                    dataBase64: attachment.fileBase64!,
+                    contentType:
+                        attachment.contentType ?? 'application/octet-stream',
+                    fileName: attachment.name,
+                  );
         }
       }
-      final created = await ref
-          .read(exploreFeedNotifierProvider.notifier)
-          .addComment(
-            widget.postId,
-            text,
-            mediaUrl: mediaUrl,
-            mediaType: mediaType,
-            mediaName: mediaName,
-          );
+      final created =
+          await ref.read(exploreFeedNotifierProvider.notifier).addComment(
+                widget.postId,
+                text,
+                mediaUrl: mediaUrl,
+                mediaType: mediaType,
+                mediaName: mediaName,
+              );
       if (mounted) {
         _comment.clear();
         setState(() => _attachment = null);
@@ -351,6 +421,9 @@ class _PostDetailPageState extends ConsumerState<PostDetailPage> {
             child: (() {
               final post = localPost ?? postAsync.valueOrNull;
               if (post == null) {
+                if (_contextUnavailable) {
+                  return const _UnavailableBanner();
+                }
                 return postAsync.when(
                   loading: () =>
                       const Center(child: CircularProgressIndicator()),
@@ -361,143 +434,152 @@ class _PostDetailPageState extends ConsumerState<PostDetailPage> {
                 );
               }
               return Column(
-                  children: [
-                    Expanded(
-                      child: ListView(
-                        controller: _scrollController,
-                        children: [
-                          PostCard(
-                            post: post,
-                            expanded: true,
-                            onLike: () => ref
-                                .read(exploreFeedNotifierProvider.notifier)
-                                .toggleLike(post.id),
-                            onComment: () {},
-                            onSave: () async {
-                              await toggleSavePost(context, ref, post.id);
-                              ref.invalidate(postDetailProvider(widget.postId));
-                            },
-                            onEdit: post.isAuthoredBy(
-                                    userId: ref
-                                        .read(authNotifierProvider)
-                                        .user
-                                        ?.githubId
-                                        .toString(),
-                                    login: ref
-                                            .read(authNotifierProvider)
-                                            .user
-                                            ?.username ??
-                                        '')
-                                ? () => promptEditPost(context, ref, post)
-                                : null,
-                            onDelete: post.isAuthoredBy(
-                                    userId: ref
-                                        .read(authNotifierProvider)
-                                        .user
-                                        ?.githubId
-                                        .toString(),
-                                    login: ref
-                                            .read(authNotifierProvider)
-                                            .user
-                                            ?.username ??
-                                        '')
-                                ? () async {
-                                    try {
-                                      await ref
-                                          .read(exploreFeedNotifierProvider.notifier)
-                                          .deletePost(post.id);
-                                      if (context.mounted) context.pop();
-                                    } on Object catch (e) {
-                                      if (context.mounted) {
-                                        ScaffoldMessenger.of(context)
-                                            .showSnackBar(
-                                          SnackBar(
-                                              content: Text(
-                                                  'Could not delete post: ${describeApiError(e)}')),
-                                        );
-                                      }
+                children: [
+                  Expanded(
+                    child: ListView(
+                      controller: _scrollController,
+                      children: [
+                        if (_contextUnavailable) const _UnavailableBanner(),
+                        PostCard(
+                          post: post,
+                          expanded: true,
+                          highlightPost: _postHighlight,
+                          onLike: () => ref
+                              .read(exploreFeedNotifierProvider.notifier)
+                              .toggleLike(post.id),
+                          onComment: () {},
+                          onSave: () async {
+                            await toggleSavePost(context, ref, post.id);
+                            ref.invalidate(postDetailProvider(widget.postId));
+                          },
+                          onEdit: post.isAuthoredBy(
+                                  userId: ref
+                                      .read(authNotifierProvider)
+                                      .user
+                                      ?.githubId
+                                      .toString(),
+                                  login: ref
+                                          .read(authNotifierProvider)
+                                          .user
+                                          ?.username ??
+                                      '')
+                              ? () => promptEditPost(context, ref, post)
+                              : null,
+                          onDelete: post.isAuthoredBy(
+                                  userId: ref
+                                      .read(authNotifierProvider)
+                                      .user
+                                      ?.githubId
+                                      .toString(),
+                                  login: ref
+                                          .read(authNotifierProvider)
+                                          .user
+                                          ?.username ??
+                                      '')
+                              ? () async {
+                                  try {
+                                    await ref
+                                        .read(exploreFeedNotifierProvider
+                                            .notifier)
+                                        .deletePost(post.id);
+                                    if (context.mounted) context.pop();
+                                  } on Object catch (e) {
+                                    if (context.mounted) {
+                                      ScaffoldMessenger.of(context)
+                                          .showSnackBar(
+                                        SnackBar(
+                                            content: Text(
+                                                'Could not delete post: ${describeApiError(e)}')),
+                                      );
                                     }
                                   }
-                                : null,
-                          ),
-                          const SizedBox(height: AppSpacing.lg),
-                          Text(
-                            'Comments',
-                            style: Theme.of(context).textTheme.titleMedium,
-                          ),
-                          const SizedBox(height: AppSpacing.md),
-                          // Never blank the list while refreshing: keep
-                          // showing loaded comments (+ just-posted ones)
-                          // until the refetch lands.
-                          Builder(builder: (context) {
-                            final serverComments =
-                                commentsAsync.valueOrNull ??
-                                    const <PostComment>[];
-                            final merged = <PostComment>[
-                              ...serverComments,
-                              for (final pending in _pendingComments)
-                                if (!serverComments
-                                    .any((c) => c.id == pending.id))
-                                  pending,
-                            ];
-                            if (merged.isEmpty &&
-                                commentsAsync.isLoading) {
-                              return const Padding(
-                                padding: EdgeInsets.all(AppSpacing.xl),
-                                child: Center(
-                                    child: CircularProgressIndicator()),
-                              );
-                            }
-                            if (merged.isEmpty && commentsAsync.hasError) {
-                              return _ErrorState(
-                                  message:
-                                      commentsAsync.error.toString());
-                            }
-                            if (merged.isEmpty) {
-                              return _EmptyComments(colors: colors);
-                            }
-                            final currentUsername =
-                                ref.read(authNotifierProvider).user?.username ?? '';
-                            return Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                for (final comment in merged)
-                                  _CommentTile(
-                                    comment: comment,
-                                    colors: colors,
-                                    isOwn:
-                                        comment.authorUsername == currentUsername,
-                                    onEdit: comment.authorUsername ==
-                                            currentUsername
-                                        ? () => _editComment(comment)
-                                        : null,
-                                    onDelete: comment.authorUsername ==
-                                            currentUsername
-                                        ? () => _deleteComment(comment)
-                                        : null,
-                                  ),
-                              ],
+                                }
+                              : null,
+                        ),
+                        const SizedBox(height: AppSpacing.lg),
+                        Text(
+                          'Comments',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        const SizedBox(height: AppSpacing.md),
+                        // Never blank the list while refreshing: keep
+                        // showing loaded comments (+ just-posted ones)
+                        // until the refetch lands.
+                        Builder(builder: (context) {
+                          final serverComments = commentsAsync.valueOrNull ??
+                              const <PostComment>[];
+                          final contextComment = widget.contextData?.comment;
+                          final merged = <PostComment>[
+                            ...serverComments,
+                            if (contextComment != null &&
+                                !serverComments
+                                    .any((c) => c.id == contextComment.id))
+                              contextComment,
+                            for (final pending in _pendingComments)
+                              if (!serverComments
+                                  .any((c) => c.id == pending.id))
+                                pending,
+                          ];
+                          _scheduleFocusVisibility(merged);
+                          if (merged.isEmpty && commentsAsync.isLoading) {
+                            return const Padding(
+                              padding: EdgeInsets.all(AppSpacing.xl),
+                              child: Center(child: CircularProgressIndicator()),
                             );
-                          }),
-                        ],
-                      ),
+                          }
+                          if (merged.isEmpty && commentsAsync.hasError) {
+                            return _ErrorState(
+                                message: commentsAsync.error.toString());
+                          }
+                          if (merged.isEmpty) {
+                            return _EmptyComments(colors: colors);
+                          }
+                          final currentUsername =
+                              ref.read(authNotifierProvider).user?.username ??
+                                  '';
+                          return Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              for (final comment in merged)
+                                _CommentTile(
+                                  key: _commentKey(comment.id),
+                                  comment: comment,
+                                  colors: colors,
+                                  highlighted:
+                                      _highlightCommentId == comment.id,
+                                  isOwn:
+                                      comment.authorUsername == currentUsername,
+                                  onEdit:
+                                      comment.authorUsername == currentUsername
+                                          ? () => _editComment(comment)
+                                          : null,
+                                  onDelete:
+                                      comment.authorUsername == currentUsername
+                                          ? () => _deleteComment(comment)
+                                          : null,
+                                ),
+                            ],
+                          );
+                        }),
+                      ],
                     ),
-                    const SizedBox(height: AppSpacing.md),
-                    _CommentComposer(
-                      controller: _comment,
-                      submitting: _submitting,
-                      onSend: _submitComment,
-                      colors: colors,
-                      attachment: _attachment,
-                      onPickImage: () => unawaited(_pickImage(gif: false)),
-                      onPickGif: () => unawaited(_pickImage(gif: true)),
-                      onPasteGifUrl: () => unawaited(_pickGifUrl()),
-                      onPickFile: () => unawaited(_pickFile()),
-                      onRemoveAttachment: () =>
-                          setState(() => _attachment = null),
-                    ),
-                  ],
-                );
+                  ),
+                  const SizedBox(height: AppSpacing.md),
+                  _CommentComposer(
+                    controller: _comment,
+                    submitting: _submitting,
+                    onSend: _submitComment,
+                    colors: colors,
+                    attachment: _attachment,
+                    onPickImage: () => unawaited(_pickImage(gif: false)),
+                    onPickGif: () => unawaited(_pickImage(gif: true)),
+                    onPasteGifUrl: () => unawaited(_pickGifUrl()),
+                    onPickFile: () => unawaited(_pickFile()),
+                    onRemoveAttachment: () =>
+                        setState(() => _attachment = null),
+                  ),
+                ],
+              );
             })(),
           ),
         ),
@@ -529,11 +611,30 @@ class _EmptyComments extends StatelessWidget {
         ),
       );
 }
+
+class _UnavailableBanner extends StatelessWidget {
+  const _UnavailableBanner();
+
+  @override
+  Widget build(BuildContext context) => const Padding(
+        padding: EdgeInsets.all(AppSpacing.lg),
+        child: Center(
+          child: Text(
+            'This post or comment is no longer available',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Color(0xFF5CAEFF)),
+          ),
+        ),
+      );
+}
+
 class _CommentTile extends StatelessWidget {
   const _CommentTile({
+    super.key,
     required this.comment,
     required this.colors,
     this.isOwn = false,
+    this.highlighted = false,
     this.onEdit,
     this.onDelete,
   });
@@ -541,17 +642,24 @@ class _CommentTile extends StatelessWidget {
   final PostComment comment;
   final AppColors colors;
   final bool isOwn;
+
+  /// Deep-link pulse: `#5CAEFF` border while the target fades in.
+  final bool highlighted;
   final VoidCallback? onEdit;
   final VoidCallback? onDelete;
 
   @override
-  Widget build(BuildContext context) => Container(
+  Widget build(BuildContext context) => AnimatedContainer(
+        duration: const Duration(milliseconds: 1500),
         margin: const EdgeInsets.only(bottom: AppSpacing.sm),
         padding: const EdgeInsets.all(AppSpacing.md),
         decoration: BoxDecoration(
           color: colors.bgSurface,
           borderRadius: BorderRadius.circular(AppSpacing.inputRadius),
-          border: Border.all(color: colors.borderSubtle),
+          border: Border.all(
+            color: highlighted ? const Color(0xFF5CAEFF) : colors.borderSubtle,
+            width: highlighted ? 1.5 : 1,
+          ),
         ),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -599,8 +707,8 @@ class _CommentTile extends StatelessWidget {
                     content: comment.content,
                     mentionColor: colors.accentBlue,
                     style: Theme.of(context).textTheme.bodyMedium,
-                    onMentionTap: (username) => context.go(
-                        '/messages/chat/${Uri.encodeComponent(username)}'),
+                    onMentionTap: (username) => context
+                        .go('/messages/chat/${Uri.encodeComponent(username)}'),
                   ),
                   if (comment.hasImageMedia) ...[
                     const SizedBox(height: AppSpacing.sm),
@@ -622,8 +730,8 @@ class _CommentTile extends StatelessWidget {
                     const SizedBox(height: AppSpacing.sm),
                     InkWell(
                       onTap: () {
-                        final uri =
-                            Uri.tryParse(resolveServerMediaUrl(comment.mediaUrl!));
+                        final uri = Uri.tryParse(
+                            resolveServerMediaUrl(comment.mediaUrl!));
                         if (uri != null) {
                           unawaited(launchUrl(uri,
                               mode: LaunchMode.externalApplication));
@@ -647,9 +755,7 @@ class _CommentTile extends StatelessWidget {
                             Flexible(
                               child: Text(
                                 comment.mediaName ??
-                                    comment.mediaUrl!
-                                        .split('/')
-                                        .lastOrNull ??
+                                    comment.mediaUrl!.split('/').lastOrNull ??
                                     'Attachment',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,

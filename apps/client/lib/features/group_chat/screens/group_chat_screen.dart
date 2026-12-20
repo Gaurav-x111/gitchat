@@ -31,6 +31,8 @@ class GroupChatScreen extends ConsumerStatefulWidget {
     this.initialGroup,
     this.initialMembers = const <GroupMember>[],
     this.initialMessages = const <GroupMessage>[],
+    this.initialJumpToSeq,
+    this.initialHighlightMessageId,
   });
 
   final String groupId;
@@ -39,6 +41,12 @@ class GroupChatScreen extends ConsumerStatefulWidget {
   final GroupInfoData? initialGroup;
   final List<GroupMember> initialMembers;
   final List<GroupMessage> initialMessages;
+
+  /// Notification deep link: scroll to the message with this seq.
+  final int? initialJumpToSeq;
+
+  /// Notification deep link: scroll to and pulse this message id.
+  final String? initialHighlightMessageId;
 
   @override
   ConsumerState<GroupChatScreen> createState() => _GroupChatScreenState();
@@ -56,17 +64,64 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
   bool _searching = false;
   final TextEditingController _searchController = TextEditingController();
 
+  final Map<String, GlobalKey> _messageKeys = <String, GlobalKey>{};
+  Timer? _highlightTimer;
+  String? _highlightedMessageId;
+  bool _jumpScheduled = false;
+
+  GlobalKey _messageKey(String id) =>
+      _messageKeys.putIfAbsent(id, GlobalKey.new);
+
+  String? get _targetMessageId {
+    final byId = widget.initialHighlightMessageId;
+    if (byId != null && byId.isNotEmpty) return byId;
+    final seq = widget.initialJumpToSeq;
+    if (seq == null) return null;
+    for (final m in _messages) {
+      if (m.groupSeq == seq) return m.id;
+    }
+    return null;
+  }
+
+  /// Scrolls to the deep-linked message (by id, else by seq) and pulses
+  /// it briefly. Safe to call repeatedly; only the first hit acts.
+  void _scheduleJumpToTarget() {
+    final targetId = _targetMessageId;
+    if (targetId == null || _jumpScheduled) return;
+    if (!_messages.any((m) => m.id == targetId)) return;
+    _jumpScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final ctx = _messageKeys[targetId]?.currentContext;
+      if (ctx != null) {
+        unawaited(Scrollable.ensureVisible(
+          ctx,
+          duration: const Duration(milliseconds: 400),
+          curve: Curves.easeOut,
+          alignment: 0.3,
+        ));
+      }
+      setState(() => _highlightedMessageId = targetId);
+      _highlightTimer?.cancel();
+      _highlightTimer = Timer(const Duration(milliseconds: 1500), () {
+        if (mounted) setState(() => _highlightedMessageId = null);
+      });
+    });
+  }
+
   @override
   void initState() {
     super.initState();
     _group = widget.initialGroup;
     _members = List<GroupMember>.of(widget.initialMembers);
     _messages = sortAndDedupeGroupMessages(widget.initialMessages);
+    _scheduleJumpToTarget();
     if (widget.loadRemote) unawaited(_loadRemote());
   }
 
   @override
   void dispose() {
+    _highlightTimer?.cancel();
     _controller.dispose();
     _searchController.dispose();
     _scrollController.dispose();
@@ -113,6 +168,7 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
             _messages = sortAndDedupeGroupMessages([..._messages, ...remote]);
           }
         });
+        _scheduleJumpToTarget();
       }
     } catch (_) {
       // Offline / test preview keeps initial data.
@@ -121,7 +177,8 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
 
   void _snack(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _send() async {
@@ -401,8 +458,8 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
     final now = DateTime.now();
     final query = _searchController.text.trim().toLowerCase();
     final messages = sortAndDedupeGroupMessages(_messages);
-    final lastOutgoingIndex = messages.lastIndexWhere(
-        (m) => !m.isSystem && _isMine(m));
+    final lastOutgoingIndex =
+        messages.lastIndexWhere((m) => !m.isSystem && _isMine(m));
     final children = <Widget>[];
     DateTime? previousDay;
 
@@ -418,7 +475,8 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
             latestReadAt: readers
                 .map((e) => e.readAt)
                 .whereType<DateTime>()
-                .fold<DateTime?>(null, (a, b) => a == null || b.isAfter(a) ? b : a),
+                .fold<DateTime?>(
+                    null, (a, b) => a == null || b.isAfter(a) ? b : a),
           ),
         ),
       );
@@ -448,22 +506,33 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
           other != null &&
           !other.isSystem &&
           other.senderUsername == m.senderUsername &&
-          (other.senderId.isNotEmpty
-              ? other.senderId == m.senderId
-              : true);
+          (other.senderId.isNotEmpty ? other.senderId == m.senderId : true);
       final firstInCluster = !sameSender(prev);
       final lastInCluster = !sameSender(next);
       final readers = _readersFor(m);
-      children.add(GroupMessageBubble(
-        message: m,
-        mine: mine,
-        showSenderName: !mine && firstInCluster,
-        showAvatar: !mine && lastInCluster,
-        seenByAnyone: readers.isNotEmpty,
-        onReactionTap: (emoji) => _toggleReaction(m, emoji),
-        onLongPress: () => setState(() => _replyTo = m),
-        onRetry: () => _snack('Retrying message…'),
-      ));
+      final highlighted = _highlightedMessageId == m.id;
+      children.add(
+        Container(
+          key: _messageKey(m.id),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: highlighted ? const Color(0xFF5CAEFF) : Colors.transparent,
+              width: highlighted ? 1.5 : 0,
+            ),
+          ),
+          child: GroupMessageBubble(
+            message: m,
+            mine: mine,
+            showSenderName: !mine && firstInCluster,
+            showAvatar: !mine && lastInCluster,
+            seenByAnyone: readers.isNotEmpty,
+            onReactionTap: (emoji) => _toggleReaction(m, emoji),
+            onLongPress: () => setState(() => _replyTo = m),
+            onRetry: () => _snack('Retrying message…'),
+          ),
+        ),
+      );
       if (mine && i == lastOutgoingIndex) children.add(seenBar(m));
     }
 
@@ -498,7 +567,8 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
               height: 44,
               child: isData
                   ? LocalMediaImage(source: url)
-                  : Image.network(url, fit: BoxFit.cover,
+                  : Image.network(url,
+                      fit: BoxFit.cover,
                       errorBuilder: (_, __, ___) => const Icon(
                           Icons.broken_image_outlined,
                           color: GroupColors.subtitle)),
@@ -507,8 +577,8 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
           const SizedBox(width: 8),
           const Expanded(
             child: Text('Ready to send',
-                style: TextStyle(
-                    color: GroupColors.incomingText, fontSize: 12.5)),
+                style:
+                    TextStyle(color: GroupColors.incomingText, fontSize: 12.5)),
           ),
           IconButton(
             tooltip: 'Remove attachment',
@@ -528,9 +598,8 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
         ? group!.name.trim()
         : widget.groupId.replaceAll('-', ' ');
     final memberCount = group?.memberCount ?? _members.length;
-    final status = (group?.statusText?.trim().isNotEmpty ?? false)
-        ? 'Active'
-        : 'Active';
+    final status =
+        (group?.statusText?.trim().isNotEmpty ?? false) ? 'Active' : 'Active';
 
     return Scaffold(
       backgroundColor: GroupColors.canvas,
@@ -598,7 +667,8 @@ class _GroupChatScreenState extends ConsumerState<GroupChatScreen> {
               ),
               PopupMenuItem<String>(
                 value: 'mute',
-                child: Text(_muted ? 'Unmute notifications' : 'Mute notifications',
+                child: Text(
+                    _muted ? 'Unmute notifications' : 'Mute notifications',
                     style: const TextStyle(color: GroupColors.incomingText)),
               ),
             ],

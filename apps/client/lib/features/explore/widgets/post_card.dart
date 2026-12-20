@@ -78,8 +78,7 @@ void showLikedBySheet(BuildContext context, WidgetRef ref, String postId) {
                       ? Padding(
                           padding: const EdgeInsets.all(AppSpacing.lg),
                           child: Text('No likes yet',
-                              style:
-                                  TextStyle(color: colors.textSecondary)),
+                              style: TextStyle(color: colors.textSecondary)),
                         )
                       : ListView(
                           shrinkWrap: true,
@@ -129,7 +128,9 @@ Future<void> promptEditPost(
   );
   if (edited == null || !context.mounted) return;
   try {
-    await ref.read(exploreFeedNotifierProvider.notifier).editPost(post.id, edited);
+    await ref
+        .read(exploreFeedNotifierProvider.notifier)
+        .editPost(post.id, edited);
   } on Object catch (e) {
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -138,6 +139,7 @@ Future<void> promptEditPost(
     }
   }
 }
+
 class PostCard extends ConsumerWidget {
   const PostCard({
     super.key,
@@ -149,9 +151,13 @@ class PostCard extends ConsumerWidget {
     this.onEdit,
     this.onSave,
     this.expanded = false,
+    this.highlightPost = false,
   });
 
   final ExplorePost post;
+
+  /// Notification deep-link pulse: `#5CAEFF` border while true.
+  final bool highlightPost;
   final VoidCallback? onTap;
   final VoidCallback? onLike;
   final VoidCallback? onComment;
@@ -173,14 +179,23 @@ class PostCard extends ConsumerWidget {
         : AppColors.light;
 
     return MouseRegion(
-      cursor: onTap == null ? SystemMouseCursors.basic : SystemMouseCursors.click,
+      cursor:
+          onTap == null ? SystemMouseCursors.basic : SystemMouseCursors.click,
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 150),
+        duration: highlightPost
+            ? const Duration(milliseconds: 1500)
+            : const Duration(milliseconds: 150),
         margin: const EdgeInsets.only(bottom: AppSpacing.md),
         decoration: BoxDecoration(
-          color: colors.bgSurface,
+          color: highlightPost
+              ? const Color(0xFF5CAEFF).withValues(alpha: 0.08)
+              : colors.bgSurface,
           borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
-          border: Border.all(color: colors.borderSubtle),
+          border: Border.all(
+            color:
+                highlightPost ? const Color(0xFF5CAEFF) : colors.borderSubtle,
+            width: highlightPost ? 1.5 : 1,
+          ),
         ),
         child: Material(
           color: Colors.transparent,
@@ -210,7 +225,8 @@ class PostCard extends ConsumerWidget {
                     ],
                     if (post.gifUrl != null) ...[
                       const SizedBox(height: AppSpacing.md),
-                      _RemoteMedia(url: post.gifUrl!, colors: colors, isGif: true),
+                      _RemoteMedia(
+                          url: post.gifUrl!, colors: colors, isGif: true),
                     ],
                   ],
                   if (post.linkMeta != null) ...[
