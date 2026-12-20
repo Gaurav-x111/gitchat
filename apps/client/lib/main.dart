@@ -13,6 +13,7 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'features/auth/auth_service.dart';
 import 'features/call/widgets/incoming_call_listener.dart';
 import 'features/di/providers.dart';
+import 'features/security/app_lock_gate.dart';
 import 'router/app_router.dart';
 
 Future<void> main() async {
@@ -81,8 +82,7 @@ class _GitchatAppState extends ConsumerState<GitchatApp>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // App-switcher privacy cover (only when screenshot blocking is on):
     // recents snapshots never show message content.
-    final enabled =
-        ref.read(settingsNotifierProvider).blockScreenshots;
+    final enabled = ref.read(settingsNotifierProvider).blockScreenshots;
     final cover = enabled &&
         (state == AppLifecycleState.paused ||
             state == AppLifecycleState.hidden ||
@@ -113,7 +113,12 @@ class _GitchatAppState extends ConsumerState<GitchatApp>
       routerConfig: router,
       builder: (context, child) => Stack(
         children: [
-          IncomingCallListener(child: child ?? const SizedBox.shrink()),
+          // AppLockGate is opt-in (disabled by default): a no-op until
+          // the user enables App Lock in Settings. It sits INSIDE
+          // IncomingCallListener so call banners stay usable while locked.
+          IncomingCallListener(
+            child: AppLockGate(child: child ?? const SizedBox.shrink()),
+          ),
           if (blockScreenshots && _covered)
             Positioned.fill(
               child: ColoredBox(

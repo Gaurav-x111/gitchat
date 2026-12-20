@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../di/message_providers.dart'
     show realtimeSocketProvider, pushNotificationServiceProvider;
 import '../../di/providers.dart';
+import '../incoming_call_presentation.dart';
 
 /// Watches the realtime socket for `call.invite` and shows the
 /// full-screen incoming-call sheet. Also probes `GET /calls/pending` on
@@ -41,6 +42,9 @@ class _IncomingCallListenerState extends ConsumerState<IncomingCallListener> {
   StreamSubscription<Map<String, dynamic>>? _sub;
   final List<StreamSubscription<dynamic>> _pushSubs = [];
   bool _showing = false;
+  OverlayEntry? _bannerEntry;
+  Timer? _bannerTimer;
+  bool _bannerShown = false;
 
   @override
   void initState() {
@@ -96,7 +100,9 @@ class _IncomingCallListenerState extends ConsumerState<IncomingCallListener> {
       'room_id': roomId,
       'call_id': extra['callId'] ?? '',
     });
-    if (_showing) {
+    if (_bannerEntry != null) {
+      _dismissBanner();
+    } else if (_showing) {
       Navigator.of(context, rootNavigator: true).pop();
       _showing = false;
       await Future<void>.delayed(const Duration(milliseconds: 60));
@@ -145,13 +151,87 @@ class _IncomingCallListenerState extends ConsumerState<IncomingCallListener> {
     }
   }
 
+  void _dismissBanner() {
+    _bannerTimer?.cancel();
+    _bannerTimer = null;
+    _bannerEntry?.remove();
+    _bannerEntry = null;
+    _showing = false;
+  }
+
+  /// Compact top banner while foregrounded/unlocked; falls back to the
+  /// full modal sheet when backgrounded (or when no Overlay is found).
+  Future<String?> _showBanner(
+    String from,
+    bool isVideo,
+  ) async {
+    final completer = Completer<String?>();
+    late final OverlayEntry entry;
+    void finish(String? value) {
+      if (completer.isCompleted) return;
+      _dismissBanner();
+      completer.complete(value);
+    }
+
+    entry = OverlayEntry(
+      builder: (overlayContext) => Positioned(
+        top: 0,
+        left: 0,
+        right: 0,
+        child: IncomingCallBanner(
+          caller: from,
+          isVideo: isVideo,
+          onAccept: () => finish('accept'),
+          onDecline: () => finish('decline'),
+        ),
+      ),
+    );
+    try {
+      Overlay.of(context, rootOverlay: true).insert(entry);
+    } on Object {
+      return null;
+    }
+    _bannerEntry = entry;
+    _bannerShown = true;
+    _bannerTimer = Timer(const Duration(seconds: 45), () => finish(null));
+    return completer.future;
+  }
+
   Future<void> _showIncoming(Map<String, dynamic> invite) async {
     if (_showing || !mounted) return;
     _showing = true;
     final from = (invite['from'] ?? invite['caller'] ?? 'unknown').toString();
     final isVideo = invite['video'] == true;
     final roomId = (invite['room_id'] ?? invite['roomId'] ?? from).toString();
-    final action = await showModalBottomSheet<String>(
+    final presentation = IncomingCallPresentationPolicy.decide(
+      isAppResumed:
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed,
+      // No device-lock query API is bundled; a backgrounded app reports
+      // a non-resumed lifecycle state, which already forces fullScreen.
+      isDeviceLocked: false,
+    );
+    String? action;
+    if (presentation == IncomingCallPresentation.compactBanner) {
+      _bannerShown = false;
+      action = await _showBanner(from, isVideo);
+      if (_bannerShown) {
+        // Banner handled it (accept/decline/timeout): never also sheet.
+        _showing = false;
+        if (!mounted) return;
+        await _handleIncomingAction(action, invite, from, roomId, isVideo);
+        return;
+      }
+      if (!mounted) return;
+      // No Overlay available: fall back to the full sheet.
+    }
+    action = await _showIncomingSheet(from, isVideo);
+    _showing = false;
+    if (!mounted) return;
+    await _handleIncomingAction(action, invite, from, roomId, isVideo);
+  }
+
+  Future<String?> _showIncomingSheet(String from, bool isVideo) {
+    return showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
       builder: (sheetContext) => SafeArea(
@@ -189,8 +269,15 @@ class _IncomingCallListenerState extends ConsumerState<IncomingCallListener> {
         ),
       ),
     );
-    _showing = false;
-    if (!mounted) return;
+  }
+
+  Future<void> _handleIncomingAction(
+    String? action,
+    Map<String, dynamic> invite,
+    String from,
+    String roomId,
+    bool isVideo,
+  ) async {
     if (action == 'accept') {
       widget.onAccept?.call(invite);
       await _sendSignal({
@@ -224,6 +311,7 @@ class _IncomingCallListenerState extends ConsumerState<IncomingCallListener> {
 
   @override
   void dispose() {
+    _dismissBanner();
     _sub?.cancel();
     for (final sub in _pushSubs) {
       unawaited(sub.cancel());

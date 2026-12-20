@@ -20,16 +20,26 @@ import '../../../data/database/app_database.dart';
 import '../../../engines/transport/hybrid_transport_engine.dart'
     show headerStatusText;
 import '../../../features/auth/models/user.dart';
+import '../../call/widgets/call_confirm_sheet.dart';
+import '../../di/feature_providers.dart';
 import '../../di/message_providers.dart';
 import '../../di/providers.dart';
 import '../../group_chat/screens/group_camera_screen.dart';
 import '../../group_chat/widgets/group_gif_picker.dart';
 import '../../di/pq_providers.dart';
+import '../../privacy/chat_privacy_sheet.dart';
 import '../../profile/widgets/chat_status_sheet.dart';
 import '../../profile/widgets/user_profile_sheet.dart';
 import '../chat_prefs.dart';
+import '../scheduled_message_service.dart' show ScheduledMessageService;
+import '../swipe_to_reply.dart';
 import 'chat_media_sheet.dart';
 import 'link_preview_card.dart';
+import 'multi_media_staging.dart';
+import 'scheduled_messages_ui.dart';
+import 'select_text_sheet.dart';
+import 'typing_bubble.dart';
+import 'voice_note_widgets.dart';
 
 /// Shared chat surface used by the standalone route and desktop master-detail
 /// pane. Messages and delivery state come from the Drift-backed repository.
@@ -52,7 +62,9 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
   final _scrollController = ScrollController();
   final _searchController = TextEditingController();
   final Map<String, GlobalKey> _messageKeys = <String, GlobalKey>{};
+  final TypingIndicatorTracker _typingTracker = TypingIndicatorTracker();
   LocalMedia? _pendingMedia;
+  final List<LocalMedia> _pendingMediaList = <LocalMedia>[];
   DbMessage? _replyTo;
   bool _showSearch = false;
   String _searchQuery = '';
@@ -74,9 +86,19 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
       );
       try {
         _socketSub = ref.read(realtimeSocketProvider).events.listen((event) {
-          final type = event['type'];
+          final type = (event['type'] ?? '').toString();
           if (type == 'message.new' || type == 'message.status') {
             unawaited(_pollDelta());
+          }
+          if (type.contains('typing')) {
+            final sender = (event['from'] ??
+                    event['sender'] ??
+                    event['username'] ??
+                    widget.username)
+                .toString();
+            if (sender.toLowerCase() == widget.username.trim().toLowerCase()) {
+              _typingTracker.markTyping(id: sender, name: sender);
+            }
           }
         });
       } on Object catch (_) {
@@ -99,8 +121,8 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
           .then((_) {}, onError: (Object _) {}));
       try {
         await ref.read(dioClientProvider).get<dynamic>(
-          '/keys/${Uri.encodeComponent(widget.username)}',
-        );
+              '/keys/${Uri.encodeComponent(widget.username)}',
+            );
       } on Object catch (_) {
         // peerProvider's /users fetch above is the fallback source.
       }
@@ -123,6 +145,7 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
 
   @override
   void dispose() {
+    _typingTracker.dispose();
     _deltaTimer?.cancel();
     _socketSub?.cancel();
     _controller.dispose();
@@ -134,18 +157,35 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
   GlobalKey _keyFor(String id) =>
       _messageKeys.putIfAbsent(id, () => GlobalKey());
 
+  List<LocalMedia> get _stagedMedia => _pendingMediaList.isNotEmpty
+      ? List<LocalMedia>.unmodifiable(_pendingMediaList)
+      : (_pendingMedia == null
+          ? const <LocalMedia>[]
+          : <LocalMedia>[_pendingMedia!]);
+
+  String _outgoingContent(String text, List<LocalMedia> medias) {
+    if (medias.isEmpty) return text;
+    final uris = medias.map((m) => m.dataUri).join('\n');
+    return text.isEmpty ? uris : '$text\n$uris';
+  }
+
+  void _clearComposerMedia() {
+    _pendingMedia = null;
+    _pendingMediaList.clear();
+  }
+
   Future<void> _send() async {
     final text = _controller.text.trim();
-    final media = _pendingMedia;
-    if (text.isEmpty && media == null) return;
-    final content = media == null ? text : '$text\n${media.dataUri}';
+    final medias = _stagedMedia;
+    if (text.isEmpty && medias.isEmpty) return;
+    final content = _outgoingContent(text, medias);
     final reply = _replyTo;
     // Clear the composer immediately so the field never keeps stale text
     // while the send/flush is in flight (even if the transport fails).
     _controller.clear();
     if (mounted) {
       setState(() {
-        _pendingMedia = null;
+        _clearComposerMedia();
         _replyTo = null;
       });
     }
@@ -171,6 +211,51 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     }
   }
 
+  /// Long-press Send: schedule the current composer content via the
+  /// foreground [ScheduledMessageService] (sends when the app is open
+  /// or reconnects — see [kScheduledMessageNotice]).
+  Future<void> _scheduleCurrent() async {
+    final text = _controller.text.trim();
+    final medias = _stagedMedia;
+    if (text.isEmpty && medias.isEmpty) {
+      _error('Write a message first, then long-press Send to schedule it.');
+      return;
+    }
+    final when = await showScheduleMessagePicker(context);
+    if (when == null || !mounted) return;
+    final service = ref.read(scheduledMessageServiceProvider).valueOrNull;
+    if (service == null) {
+      _error('Scheduling is not available yet.');
+      return;
+    }
+    service.schedule(
+      conversationType: 'dm',
+      conversationId: widget.username,
+      body: _outgoingContent(text, medias),
+      scheduledFor: when,
+      localMediaPaths:
+          medias.isEmpty ? null : medias.map((m) => m.dataUri).toList(),
+    );
+    _controller.clear();
+    setState(() {
+      _clearComposerMedia();
+      _replyTo = null;
+    });
+    _error('Scheduled for later');
+  }
+
+  Future<void> _showScheduledSheet(ScheduledMessageService service) {
+    return showScheduledMessagesSheet(
+      context,
+      service,
+      conversationType: 'dm',
+      conversationId: widget.username,
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
+  }
+
   /// Id the peer knows this message by (own client id, or the sender
   /// client id embedded in an incoming row's wire marker).
   static String _visibleId(DbMessage m) => m.role == 'sender'
@@ -186,11 +271,9 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
 
   Future<void> _showEditDialog(DbMessage message) async {
     final mediaAt = message.content.indexOf('\ndata:image');
-    final mediaSuffix =
-        mediaAt >= 0 ? message.content.substring(mediaAt) : '';
-    final head = mediaAt >= 0
-        ? message.content.substring(0, mediaAt)
-        : message.content;
+    final mediaSuffix = mediaAt >= 0 ? message.content.substring(mediaAt) : '';
+    final head =
+        mediaAt >= 0 ? message.content.substring(0, mediaAt) : message.content;
     final edited = await showEditTextDialog(
       context,
       title: 'Edit message',
@@ -210,7 +293,14 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     try {
       final media = await pickLocalImage();
       if (media == null || !mounted) return;
-      setState(() => _pendingMedia = media);
+      if (_pendingMediaList.length >= kMaxMultiMediaItems) {
+        _error('You can attach up to $kMaxMultiMediaItems items.');
+        return;
+      }
+      setState(() {
+        _pendingMediaList.add(media);
+        _pendingMedia = media;
+      });
     } on Object catch (e) {
       _error(e.toString());
     }
@@ -271,9 +361,9 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
   Future<void> _pickGifFromServer() async {
     try {
       final response = await ref.read(dioClientProvider).get<dynamic>(
-            '/gifs/search',
-            queryParameters: const {'q': ''},
-          );
+        '/gifs/search',
+        queryParameters: const {'q': ''},
+      );
       final data = response.data;
       final enabled = data is Map && data['enabled'] == true;
       if (!enabled) {
@@ -286,9 +376,9 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
         gifSearchEnabled: true,
         gifSearcher: (query) async {
           final res = await ref.read(dioClientProvider).get<dynamic>(
-                '/gifs/search',
-                queryParameters: {'q': query},
-              );
+            '/gifs/search',
+            queryParameters: {'q': query},
+          );
           final map = res.data;
           if (map is Map && map['items'] is List) {
             return (map['items'] as List)
@@ -302,7 +392,7 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
       );
       if (picked?.url != null && picked!.url!.isNotEmpty && mounted) {
         setState(() {
-          _pendingMedia = null;
+          _clearComposerMedia();
           _controller.text = _controller.text.isEmpty
               ? picked.url!
               : '${_controller.text.trim()} ${picked.url!}';
@@ -315,7 +405,8 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
 
   void _error(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
   }
 
   @override
@@ -390,6 +481,24 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
             ],
           ),
         ),
+        ListenableBuilder(
+          listenable: _typingTracker,
+          builder: (context, _) {
+            final typing = _typingTracker.active.where(
+              (p) =>
+                  p.id.trim().toLowerCase() ==
+                  widget.username.trim().toLowerCase(),
+            );
+            if (typing.isEmpty) return const SizedBox.shrink();
+            return Padding(
+              padding: const EdgeInsets.only(left: AppSpacing.md),
+              child: TypingBubble(
+                senderName: typing.first.name,
+                showAvatar: true,
+              ),
+            );
+          },
+        ),
         _composer(context, colors, user?.username ?? ''),
       ],
     );
@@ -409,13 +518,31 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     return content.replaceAll(_mediaUriPattern, '').trim().isEmpty;
   }
 
+  static final RegExp _voiceMarkerPattern = RegExp(r'voice-note:(\d+)');
+  static final RegExp _audioPathPattern =
+      RegExp(r'\S+\.(m4a|aac|opus|mp3|wav|ogg)\b', caseSensitive: false);
+
+  /// Voice-note attachments arrive as `data:audio/...` payloads, an
+  /// audio file path, or a `voice-note:<seconds>` marker. Returns the
+  /// marker duration when present (0 when the sender sent none).
+  Duration? _voiceDurationOf(String content) {
+    final marker = _voiceMarkerPattern.firstMatch(content);
+    if (marker != null) {
+      return Duration(seconds: int.tryParse(marker.group(1) ?? '') ?? 0);
+    }
+    if (content.trim().startsWith('data:audio/') ||
+        _audioPathPattern.hasMatch(content)) {
+      return Duration.zero;
+    }
+    return null;
+  }
+
   String? _replyThumbnail(DbMessage message) {
     final target = message.replyToClientId;
     if (target == null || target.isEmpty) return null;
-    final all = ref
-            .read(conversationMessagesProvider(widget.username))
-            .valueOrNull ??
-        const <DbMessage>[];
+    final all =
+        ref.read(conversationMessagesProvider(widget.username)).valueOrNull ??
+            const <DbMessage>[];
     for (final m in all) {
       if (m.clientMessageId == target || _visibleId(m) == target) {
         final media = _mediaUriPattern.firstMatch(m.content);
@@ -525,156 +652,166 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
           ],
         );
 
-    return Align(
-      key: _keyFor(message.clientMessageId),
-      alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 520),
-        child: GestureDetector(
-          onLongPress: () => _showMessageActions(message, prefs),
-          onTap: status == 'failed'
-              ? () async {
-                  final repo = ref.read(chatRepositoryProvider).valueOrNull;
-                  await repo?.retry(message.clientMessageId);
-                }
-              : null,
-          child: Container(
-            // Consecutive same-sender lines stack tight (3dp); a turn
-            // change breathes (12dp). Captionless media uses a tight 3dp
-            // frame with the timestamp overlaid on the image.
-            margin: EdgeInsets.only(bottom: tight ? 3 : 12),
-            padding: mediaOnly
-                ? const EdgeInsets.all(3)
-                : const EdgeInsets.all(AppSpacing.md),
-            decoration: BoxDecoration(
-              color: mine
-                  ? Color.lerp(c.bgElevated, prefs.theme.accent, 0.22)
-                  : c.bgSurface,
-              borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
-              border: Border.all(
-                color: isPinned
-                    ? prefs.theme.accent
-                    : colorsForStatus(c, status),
-                width: isPinned ? 2 : 1,
+    return SwipeToReply(
+      onReply: () => setState(() => _replyTo = message),
+      child: Align(
+        key: _keyFor(message.clientMessageId),
+        alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 520),
+          child: GestureDetector(
+            onLongPress: () => _showMessageActions(message, prefs),
+            onTap: status == 'failed'
+                ? () async {
+                    final repo = ref.read(chatRepositoryProvider).valueOrNull;
+                    await repo?.retry(message.clientMessageId);
+                  }
+                : null,
+            child: Container(
+              // Consecutive same-sender lines stack tight (3dp); a turn
+              // change breathes (12dp). Captionless media uses a tight 3dp
+              // frame with the timestamp overlaid on the image.
+              margin: EdgeInsets.only(bottom: tight ? 3 : 12),
+              padding: mediaOnly
+                  ? const EdgeInsets.all(3)
+                  : const EdgeInsets.all(AppSpacing.md),
+              decoration: BoxDecoration(
+                color: mine
+                    ? Color.lerp(c.bgElevated, prefs.theme.accent, 0.22)
+                    : c.bgSurface,
+                borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
+                border: Border.all(
+                  color: isPinned
+                      ? prefs.theme.accent
+                      : colorsForStatus(c, status),
+                  width: isPinned ? 2 : 1,
+                ),
               ),
-            ),
-            child: mediaOnly
-                ? Stack(
-                    children: [
-                      ClipRRect(
-                        borderRadius:
-                            BorderRadius.circular(AppSpacing.inputRadius),
-                        child: LocalMediaImage(
-                          source: mediaMatch?.group(0) ?? message.content,
-                          width: 220,
-                          height: 180,
-                          fit: BoxFit.contain,
-                        ),
-                      ),
-                      Positioned(
-                        right: 6,
-                        bottom: 6,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 5, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: Colors.black54,
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Text(
-                            timeText,
-                            style: const TextStyle(
-                                color: Colors.white, fontSize: 10),
+              child: mediaOnly
+                  ? Stack(
+                      children: [
+                        ClipRRect(
+                          borderRadius:
+                              BorderRadius.circular(AppSpacing.inputRadius),
+                          child: LocalMediaImage(
+                            source: mediaMatch?.group(0) ?? message.content,
+                            width: 220,
+                            height: 180,
+                            fit: BoxFit.contain,
                           ),
                         ),
-                      ),
-                    ],
-                  )
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (message.replyToSnippet != null &&
-                          message.replyToSnippet!.isNotEmpty) ...[
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: AppSpacing.sm,
-                            vertical: AppSpacing.xs,
-                          ),
-                          decoration: BoxDecoration(
-                            color: c.bgElevated,
-                            borderRadius:
-                                BorderRadius.circular(AppSpacing.xs),
-                            border: Border(
-                              left: BorderSide(
-                                color: prefs.theme.accent,
-                                width: 3,
-                              ),
+                        Positioned(
+                          right: 6,
+                          bottom: 6,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 5, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: Colors.black54,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              timeText,
+                              style: const TextStyle(
+                                  color: Colors.white, fontSize: 10),
                             ),
                           ),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              if (replyThumb != null)
-                                Padding(
-                                  padding: const EdgeInsets.only(right: 6),
-                                  child: ClipRRect(
-                                    borderRadius: BorderRadius.circular(4),
-                                    child: LocalMediaImage(
-                                      source: replyThumb,
-                                      width: 40,
-                                      height: 40,
-                                    ),
-                                  ),
-                                ),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      message.replyToSender ?? '',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.w700,
-                                        color: prefs.theme.accent,
-                                      ),
-                                    ),
-                                    Text(
-                                      message.replyToSnippet!,
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: c.textSecondary,
-                                      ),
-                                    ),
-                                  ],
+                        ),
+                      ],
+                    )
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (message.replyToSnippet != null &&
+                            message.replyToSnippet!.isNotEmpty) ...[
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: AppSpacing.sm,
+                              vertical: AppSpacing.xs,
+                            ),
+                            decoration: BoxDecoration(
+                              color: c.bgElevated,
+                              borderRadius:
+                                  BorderRadius.circular(AppSpacing.xs),
+                              border: Border(
+                                left: BorderSide(
+                                  color: prefs.theme.accent,
+                                  width: 3,
                                 ),
                               ),
-                            ],
+                            ),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                if (replyThumb != null)
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 6),
+                                    child: ClipRRect(
+                                      borderRadius: BorderRadius.circular(4),
+                                      child: LocalMediaImage(
+                                        source: replyThumb,
+                                        width: 40,
+                                        height: 40,
+                                      ),
+                                    ),
+                                  ),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        message.replyToSender ?? '',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700,
+                                          color: prefs.theme.accent,
+                                        ),
+                                      ),
+                                      Text(
+                                        message.replyToSnippet!,
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: c.textSecondary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: AppSpacing.xs),
+                          const SizedBox(height: AppSpacing.xs),
+                        ],
+                        if (_voiceDurationOf(message.content) != null)
+                          VoiceNoteTile(
+                            duration: _voiceDurationOf(message.content)!,
+                            waveform: const <double>[],
+                          )
+                        else
+                          MessageBody(
+                              content: message.content, color: c.textPrimary),
+                        if (hasPreview) ...[
+                          const SizedBox(height: AppSpacing.sm),
+                          LinkPreviewCard(url: previewUrl),
+                        ],
+                        if (message.editedAt != null && !mine) ...[
+                          const SizedBox(height: 2),
+                          Text('edited',
+                              style: TextStyle(
+                                  fontSize: 10, color: c.textSecondary)),
+                        ],
+                        const SizedBox(height: 4),
+                        metaRow(),
                       ],
-                      MessageBody(
-                          content: message.content, color: c.textPrimary),
-                      if (hasPreview) ...[
-                        const SizedBox(height: AppSpacing.sm),
-                        LinkPreviewCard(url: previewUrl),
-                      ],
-                      if (message.editedAt != null && !mine) ...[
-                        const SizedBox(height: 2),
-                        Text('edited',
-                            style: TextStyle(
-                                fontSize: 10, color: c.textSecondary)),
-                      ],
-                      const SizedBox(height: 4),
-                      metaRow(),
-                    ],
-                  ),
+                    ),
+            ),
           ),
         ),
       ),
@@ -748,7 +885,8 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                       ),
                     ],
                   ),
-                  if (peerStatus != null && peerStatus.badgeText.isNotEmpty) ...[
+                  if (peerStatus != null &&
+                      peerStatus.badgeText.isNotEmpty) ...[
                     const SizedBox(height: 2),
                     Row(
                       mainAxisSize: MainAxisSize.min,
@@ -779,15 +917,15 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       IconButton.filledTonal(
-                          onPressed: () => GoRouter.of(context).push(_callRoute(peer, false)),
-                          icon: const Icon(Icons.call_outlined, size: 16),
-                          tooltip: 'Voice call',
-                        ),
+                        onPressed: () => unawaited(_startCall(peer, false)),
+                        icon: const Icon(Icons.call_outlined, size: 16),
+                        tooltip: 'Voice call',
+                      ),
                       IconButton.filledTonal(
-                          onPressed: () => GoRouter.of(context).push(_callRoute(peer, true)),
-                          icon: const Icon(Icons.videocam_outlined, size: 16),
-                          tooltip: 'Video call',
-                        ),
+                        onPressed: () => unawaited(_startCall(peer, true)),
+                        icon: const Icon(Icons.videocam_outlined, size: 16),
+                        tooltip: 'Video call',
+                      ),
                     ],
                   ),
                 ],
@@ -798,9 +936,9 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
               icon: const Icon(Icons.more_vert),
               onSelected: (value) => _onOverflowAction(value, prefs),
               itemBuilder: (context) {
-                final pinned =
-                    ref.watch(pinnedChatsProvider).contains(
-                        widget.username.trim().toLowerCase());
+                final pinned = ref
+                    .watch(pinnedChatsProvider)
+                    .contains(widget.username.trim().toLowerCase());
                 return <PopupMenuEntry<String>>[
                   const PopupMenuItem(
                       value: 'contact', child: Text('View contact')),
@@ -822,6 +960,8 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                       child: Text('Disappearing messages')),
                   const PopupMenuItem(
                       value: 'theme', child: Text('Chat theme')),
+                  const PopupMenuItem(
+                      value: 'privacy', child: Text('Chat privacy')),
                   const PopupMenuItem(
                       value: 'block', child: Text('Block user')),
                   const PopupMenuItem(
@@ -858,6 +998,13 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
         await _showDisappearingSheet(prefs);
       case 'theme':
         await _showThemeSheet(prefs);
+      case 'privacy':
+        await showChatPrivacyOverridesSheet(
+          context,
+          ref,
+          chatKey: widget.username,
+          title: widget.username,
+        );
       case 'block':
         await blockUserByName(context, ref, widget.username);
         if (mounted && context.canPop()) context.pop();
@@ -897,8 +1044,7 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                       .setDisappearingHours(hours);
                   if (!mounted) return;
                   if (hours > 0) {
-                    final repo =
-                        ref.read(chatRepositoryProvider).valueOrNull;
+                    final repo = ref.read(chatRepositoryProvider).valueOrNull;
                     final cutoff = DateTime.now()
                         .subtract(Duration(hours: hours))
                         .microsecondsSinceEpoch;
@@ -936,8 +1082,7 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                       onTap: () async {
                         Navigator.of(sheetContext).pop();
                         await ref
-                            .read(
-                                chatPrefsProvider(widget.username).notifier)
+                            .read(chatPrefsProvider(widget.username).notifier)
                             .setTheme(theme.id);
                       },
                       child: Column(
@@ -952,9 +1097,8 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                           ),
                           const SizedBox(height: 4),
                           Text(theme.label,
-                              style: Theme.of(sheetContext)
-                                  .textTheme
-                                  .bodySmall),
+                              style:
+                                  Theme.of(sheetContext).textTheme.bodySmall),
                         ],
                       ),
                     ),
@@ -967,8 +1111,7 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     );
   }
 
-  Widget _pinnedBanner(
-      BuildContext context, AppColors c, ChatPrefs prefs) {
+  Widget _pinnedBanner(BuildContext context, AppColors c, ChatPrefs prefs) {
     return Material(
       color: c.bgElevated,
       child: ListTile(
@@ -983,8 +1126,9 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
         trailing: IconButton(
           tooltip: 'Unpin message',
           icon: const Icon(Icons.close, size: 18),
-          onPressed: () => unawaited(
-              ref.read(chatPrefsProvider(widget.username).notifier).unpinMessage()),
+          onPressed: () => unawaited(ref
+              .read(chatPrefsProvider(widget.username).notifier)
+              .unpinMessage()),
         ),
         onTap: () => _scrollToMessage(prefs.pinnedMessageId ?? ''),
       ),
@@ -1042,6 +1186,18 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
               onTap: () {
                 Navigator.of(sheetContext).pop();
                 setState(() => _replyTo = message);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.select_all),
+              title: const Text('Select text'),
+              onTap: () {
+                Navigator.of(sheetContext).pop();
+                final mediaAt = message.content.indexOf('\ndata:image');
+                final text = mediaAt >= 0
+                    ? message.content.substring(0, mediaAt)
+                    : message.content;
+                unawaited(showSelectTextSheet(context, text));
               },
             ),
             if (message.role == 'sender')
@@ -1126,6 +1282,16 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
   }
 
   String _callMode(bool isVideo) => isVideo ? 'video' : 'voice';
+
+  Future<void> _startCall(User? peer, bool isVideo) async {
+    final confirmed = await showCallConfirmSheet(
+      context,
+      peerName: widget.username,
+      isVideo: isVideo,
+    );
+    if (!confirmed || !mounted) return;
+    await GoRouter.of(context).push(_callRoute(peer, isVideo));
+  }
 
   String _callRoute(User? peer, bool isVideo) {
     final peerParam = Uri.encodeQueryComponent(widget.username);
@@ -1232,6 +1398,21 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            Builder(builder: (context) {
+              final scheduled =
+                  ref.watch(scheduledMessageServiceProvider).valueOrNull;
+              final count = scheduled?.pendingCount('dm', widget.username) ?? 0;
+              if (scheduled == null || count <= 0) {
+                return const SizedBox.shrink();
+              }
+              return Align(
+                alignment: Alignment.centerLeft,
+                child: ScheduledCountPill(
+                  count: count,
+                  onTap: () => unawaited(_showScheduledSheet(scheduled)),
+                ),
+              );
+            }),
             if (_replyTo != null)
               Container(
                 margin: const EdgeInsets.only(bottom: AppSpacing.sm),
@@ -1266,8 +1447,8 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                             _snippetOf(_replyTo!.content),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                                fontSize: 11, color: c.textSecondary),
+                            style:
+                                TextStyle(fontSize: 11, color: c.textSecondary),
                           ),
                         ],
                       ),
@@ -1280,7 +1461,23 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                   ],
                 ),
               ),
-            if (_pendingMedia != null)
+            if (_pendingMediaList.isNotEmpty)
+              MultiMediaStagingStrip(
+                items: List<LocalMedia>.of(_pendingMediaList),
+                onRemove: (index) => setState(() {
+                  _pendingMediaList.removeAt(index);
+                  _pendingMedia =
+                      _pendingMediaList.isEmpty ? null : _pendingMediaList.last;
+                }),
+                onReorder: (oldIndex, newIndex) => setState(() {
+                  final reordered =
+                      reorderList(_pendingMediaList, oldIndex, newIndex);
+                  _pendingMediaList
+                    ..clear()
+                    ..addAll(reordered);
+                }),
+              ),
+            if (_pendingMedia != null && _pendingMediaList.isEmpty)
               Container(
                 margin: const EdgeInsets.only(bottom: AppSpacing.sm),
                 padding: const EdgeInsets.all(AppSpacing.sm),
@@ -1306,11 +1503,13 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                           Text(
                             _pendingMedia!.name,
                             overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontSize: 12, color: c.textPrimary),
+                            style:
+                                TextStyle(fontSize: 12, color: c.textPrimary),
                           ),
                           Text(
                             _pendingMedia!.sizeLabel,
-                            style: TextStyle(fontSize: 10, color: c.textSecondary),
+                            style:
+                                TextStyle(fontSize: 10, color: c.textSecondary),
                           ),
                         ],
                       ),
@@ -1355,13 +1554,13 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                   tooltip: me.isEmpty ? 'Sign in to send' : 'Send (as $me)',
                   icon: const Icon(Icons.send, size: 18),
                   onPressed: _send,
+                  onLongPress: () => unawaited(_scheduleCurrent()),
                 ),
               ],
             ),
           ],
         ),
       );
-
 }
 
 /// Subtle wallpaper pattern (dots = 1, grid = 2) tinted with the theme accent.
@@ -1427,7 +1626,8 @@ class _FingerprintRow extends StatelessWidget {
             const SizedBox(height: 2),
             SelectableText(
               value,
-              style: const TextStyle(fontFamily: 'JetBrains Mono', fontSize: 12),
+              style:
+                  const TextStyle(fontFamily: 'JetBrains Mono', fontSize: 12),
             ),
           ],
         ),

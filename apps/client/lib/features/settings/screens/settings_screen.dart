@@ -14,9 +14,13 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/pq_fingerprint.dart';
 import '../../../core/widgets/github_avatar.dart';
 import '../../../src/rust/core_service.dart';
+import '../../../core/theme/smooth_mode.dart';
+import '../../di/feature_providers.dart';
 import '../../di/providers.dart';
 import '../../di/message_providers.dart';
 import '../../di/pq_providers.dart';
+import '../../updates/update_screen.dart';
+import 'storage_cleanup_screen.dart';
 import '../../bots/bot_providers.dart';
 import '../../bots/widgets/git_hub_bots_settings.dart';
 import '../../profile/widgets/profile_status_sheet.dart';
@@ -52,11 +56,11 @@ Future<void> _openByDefaultSettings(BuildContext context) async {
   }
 }
 
-
 /// Panic wipe: deletes the server account, then every local secret —
 /// Keystore tokens, the Drift message DB, and cached peer keys — and
 /// returns to the sign-in screen. Irreversible; caller confirms first.
-Future<void> wipeAccountAndLocalData(BuildContext context, WidgetRef ref) async {
+Future<void> wipeAccountAndLocalData(
+    BuildContext context, WidgetRef ref) async {
   final confirmed = await showDialog<bool>(
     context: context,
     builder: (dialogContext) => AlertDialog(
@@ -162,12 +166,13 @@ class SettingsScreen extends ConsumerWidget {
     return Scaffold(
       backgroundColor: colors.bgCanvas,
       appBar: AppBar(
-      title: const Text('Settings'),
-      leading: IconButton(
-        icon: const Icon(Icons.arrow_back),
-        onPressed: () => context.canPop() ? context.pop() : context.go('/messages'),
+        title: const Text('Settings'),
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back),
+          onPressed: () =>
+              context.canPop() ? context.pop() : context.go('/messages'),
+        ),
       ),
-    ),
       body: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: AppSpacing.feedMaxWidth),
@@ -273,8 +278,8 @@ class SettingsScreen extends ConsumerWidget {
                       icon: Icons.toggle_on_outlined,
                       title: 'Enable GitHub backup',
                       subtitle: 'Use GitHub as the active backup provider',
-                      value:
-                          settings.backupProvider == GitHubBackupProvider.providerId,
+                      value: settings.backupProvider ==
+                          GitHubBackupProvider.providerId,
                       colors: colors,
                       onChanged: (value) => ref
                           .read(settingsNotifierProvider.notifier)
@@ -291,7 +296,8 @@ class SettingsScreen extends ConsumerWidget {
                     _SwitchTile(
                       icon: Icons.toggle_on_outlined,
                       title: 'Enable Google Drive backup',
-                      subtitle: 'Use Google Drive as the active backup provider',
+                      subtitle:
+                          'Use Google Drive as the active backup provider',
                       value: settings.backupProvider ==
                           GoogleDriveBackupProvider.providerId,
                       colors: colors,
@@ -313,9 +319,10 @@ class SettingsScreen extends ConsumerWidget {
                     _SwitchTile(
                       icon: Icons.toggle_on_outlined,
                       title: 'Enable local backup',
-                      subtitle: 'Use the local encrypted archive as the active provider',
-                      value:
-                          settings.backupProvider == LocalBackupProvider.providerId,
+                      subtitle:
+                          'Use the local encrypted archive as the active provider',
+                      value: settings.backupProvider ==
+                          LocalBackupProvider.providerId,
                       colors: colors,
                       onChanged: (value) => ref
                           .read(settingsNotifierProvider.notifier)
@@ -347,6 +354,7 @@ class SettingsScreen extends ConsumerWidget {
                           .read(settingsNotifierProvider.notifier)
                           .setDarkMode(value),
                     ),
+                    _SmoothModeTile(colors: colors),
                   ],
                 ),
                 const SizedBox(height: AppSpacing.xl),
@@ -374,13 +382,44 @@ class SettingsScreen extends ConsumerWidget {
                           .read(settingsNotifierProvider.notifier)
                           .setHideMessagePreview(value),
                     ),
+                    _AppLockTile(colors: colors),
                     _IntegrityTile(colors: colors),
                     _Tile(
                       icon: Icons.delete_forever_outlined,
                       title: 'Delete Account & Wipe Keys',
                       subtitle: 'Erase server account + all local keys/data',
                       colors: colors,
-                      onTap: () => unawaited(wipeAccountAndLocalData(context, ref)),
+                      onTap: () =>
+                          unawaited(wipeAccountAndLocalData(context, ref)),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AppSpacing.xl),
+                _Section(
+                  title: 'STORAGE & UPDATES',
+                  colors: colors,
+                  children: [
+                    _Tile(
+                      icon: Icons.sd_storage_outlined,
+                      title: 'Storage & Cleanup',
+                      subtitle: 'Review cached media and free up space',
+                      colors: colors,
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const StorageCleanupScreen(),
+                        ),
+                      ),
+                    ),
+                    _Tile(
+                      icon: Icons.system_update_alt_outlined,
+                      title: 'Check for Updates',
+                      subtitle: 'Download and verify the latest APK',
+                      colors: colors,
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const UpdateScreen(),
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -648,7 +687,9 @@ class _IdentityCard extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  hasIdentity ? 'Identity & encryption' : 'No native PQ identity',
+                  hasIdentity
+                      ? 'Identity & encryption'
+                      : 'No native PQ identity',
                   style: Theme.of(context).textTheme.bodyMedium,
                 ),
                 const SizedBox(height: 2),
@@ -820,12 +861,106 @@ class _Tile extends StatelessWidget {
                             fontSize: 10, color: colors.textSecondary)),
                   ),
                 const SizedBox(width: AppSpacing.sm),
-                Icon(Icons.chevron_right, size: 18, color: colors.textSecondary),
+                Icon(Icons.chevron_right,
+                    size: 18, color: colors.textSecondary),
               ],
             ),
           ),
         ),
       );
+}
+
+class _SmoothModeTile extends ConsumerWidget {
+  const _SmoothModeTile({required this.colors});
+
+  final AppColors colors;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final mode = ref.watch(smoothModeProvider);
+    return _Tile(
+      icon: Icons.speed_outlined,
+      title: 'Smooth Mode',
+      subtitle: '${mode.label} · ${mode.description}',
+      colors: colors,
+      onTap: () => unawaited(_pick(context, ref, mode)),
+    );
+  }
+
+  Future<void> _pick(
+      BuildContext context, WidgetRef ref, SmoothMode current) async {
+    final picked = await showModalBottomSheet<SmoothMode>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              title: Text('Smooth Mode',
+                  style: Theme.of(sheetContext).textTheme.titleMedium),
+            ),
+            for (final mode in SmoothMode.values)
+              ListTile(
+                title: Text(mode.label),
+                subtitle: Text(mode.description),
+                trailing: mode == current ? const Icon(Icons.check) : null,
+                onTap: () => Navigator.of(sheetContext).pop(mode),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (picked == null) return;
+    ref.read(smoothModeProvider.notifier).setMode(picked);
+  }
+}
+
+class _AppLockTile extends ConsumerWidget {
+  const _AppLockTile({required this.colors});
+
+  final AppColors colors;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final lock = ref.watch(appLockProvider);
+    return ListenableBuilder(
+      listenable: lock,
+      builder: (context, _) => _SwitchTile(
+        icon: Icons.lock_outline,
+        title: 'App Lock',
+        subtitle: lock.enabled
+            ? 'Require biometrics or device PIN on launch'
+            : 'Off — unlock never required',
+        value: lock.enabled,
+        colors: colors,
+        onChanged: (value) => unawaited(_setEnabled(context, ref, value)),
+      ),
+    );
+  }
+
+  Future<void> _setEnabled(
+      BuildContext context, WidgetRef ref, bool value) async {
+    final lock = ref.read(appLockProvider);
+    if (value) {
+      // Enabling requires proof the device can authenticate (service
+      // contract); failure leaves App Lock off rather than locking the
+      // user out with no way to unlock.
+      final result = await lock.authenticateAction('Enable App Lock');
+      if (!result.ok) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(result.message ??
+                  'App Lock was not enabled: authentication unavailable.'),
+            ),
+          );
+        }
+        return;
+      }
+    }
+    lock.setEnabled(value);
+  }
 }
 
 class _SwitchTile extends StatelessWidget {

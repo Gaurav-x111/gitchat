@@ -13,6 +13,7 @@ import '../../../core/widgets/github_avatar.dart';
 import '../../di/message_providers.dart' show realtimeSocketProvider;
 import '../../di/providers.dart';
 import '../call_engine_controller.dart';
+import '../widgets/draggable_pip_overlay.dart';
 export '../call_engine_controller.dart';
 
 /// Rear cameras report a landscape sensor; in portrait the preview needs
@@ -298,9 +299,8 @@ class _CallScreenState extends ConsumerState<CallScreen> {
     final muted = engine.muted;
     final speakerOn = engine.speakerOn;
     final caution = _cautionDismissed ? null : engine.strictNetworkCaution;
-    final showPermissionAction =
-        engine.micPermissionPermanentlyDenied ||
-            engine.cameraPermissionPermanentlyDenied;
+    final showPermissionAction = engine.micPermissionPermanentlyDenied ||
+        engine.cameraPermissionPermanentlyDenied;
 
     return Scaffold(
       backgroundColor: colors.bgCanvas,
@@ -367,8 +367,7 @@ class _CallScreenState extends ConsumerState<CallScreen> {
                       tooltip: 'Dismiss',
                       visualDensity: VisualDensity.compact,
                       icon: const Icon(Icons.close, size: 18),
-                      onPressed: () =>
-                          setState(() => _cautionDismissed = true),
+                      onPressed: () => setState(() => _cautionDismissed = true),
                     ),
                   ],
                 ),
@@ -393,67 +392,67 @@ class _CallScreenState extends ConsumerState<CallScreen> {
             ),
           ),
           Expanded(
-            child: CallParticipantGrid(
-              tiles: [
-                _Tile(
-                  isMe: true,
-                  username: 'You',
-                  avatar: widget.avatarUrl.isNotEmpty
-                      ? CircleAvatar(
-                          radius: 24,
-                          backgroundColor: colors.bgElevated,
-                          backgroundImage: NetworkImage(widget.avatarUrl),
-                        )
-                      : SvgPicture.asset(
-                          'assets/images/gitchat-logo.svg',
-                          width: 48,
-                          height: 48,
-                          fit: BoxFit.contain,
-                        ),
-                  hasVideo: effectiveVideo && engine.mediaReady && !cameraOff,
-                  hasAudio: !muted,
-                  videoView:
-                      effectiveVideo && engine.mediaReady && !cameraOff
-                          ? Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                Builder(
-                                  builder: (context) {
-                                    final turns = rearCameraQuarterTurns(
-                                      isFrontCamera: _isFrontCamera,
-                                      isPortrait: MediaQuery.orientationOf(
-                                              context) ==
-                                          Orientation.portrait,
-                                      manualQuarterTurns: _manualQuarterTurns,
-                                    );
-                                    final view = RTCVideoView(
-                                      engine.localRenderer,
-                                      mirror: _isFrontCamera,
-                                      objectFit: RTCVideoViewObjectFit
-                                          .RTCVideoViewObjectFitCover,
-                                    );
-                                    return turns == 0
-                                        ? view
-                                        : RotatedBox(
-                                            quarterTurns: turns, child: view);
-                                  },
-                                ),
-                                Positioned(
-                                  top: AppSpacing.sm,
-                                  left: AppSpacing.sm,
-                                  child: IconButton(
-                                    tooltip: 'Rotate preview 90°',
-                                    icon: const Icon(Icons.rotate_right,
-                                        color: Colors.white),
-                                    onPressed: () => setState(() =>
-                                        _manualQuarterTurns =
-                                            (_manualQuarterTurns + 1) % 4),
-                                  ),
-                                ),
-                              ],
-                            )
-                          : null,
-                ),
+            child: Builder(builder: (context) {
+              final localVideoReady =
+                  effectiveVideo && engine.mediaReady && !cameraOff;
+              final myTile = _Tile(
+                isMe: true,
+                username: 'You',
+                avatar: widget.avatarUrl.isNotEmpty
+                    ? CircleAvatar(
+                        radius: 24,
+                        backgroundColor: colors.bgElevated,
+                        backgroundImage: NetworkImage(widget.avatarUrl),
+                      )
+                    : SvgPicture.asset(
+                        'assets/images/gitchat-logo.svg',
+                        width: 48,
+                        height: 48,
+                        fit: BoxFit.contain,
+                      ),
+                hasVideo: localVideoReady,
+                hasAudio: !muted,
+                videoView: localVideoReady
+                    ? Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          Builder(
+                            builder: (context) {
+                              final turns = rearCameraQuarterTurns(
+                                isFrontCamera: _isFrontCamera,
+                                isPortrait: MediaQuery.orientationOf(context) ==
+                                    Orientation.portrait,
+                                manualQuarterTurns: _manualQuarterTurns,
+                              );
+                              final view = RTCVideoView(
+                                engine.localRenderer,
+                                mirror: _isFrontCamera,
+                                objectFit: RTCVideoViewObjectFit
+                                    .RTCVideoViewObjectFitCover,
+                              );
+                              return turns == 0
+                                  ? view
+                                  : RotatedBox(
+                                      quarterTurns: turns, child: view);
+                            },
+                          ),
+                          Positioned(
+                            top: AppSpacing.sm,
+                            left: AppSpacing.sm,
+                            child: IconButton(
+                              tooltip: 'Rotate preview 90°',
+                              icon: const Icon(Icons.rotate_right,
+                                  color: Colors.white),
+                              onPressed: () => setState(() =>
+                                  _manualQuarterTurns =
+                                      (_manualQuarterTurns + 1) % 4),
+                            ),
+                          ),
+                        ],
+                      )
+                    : null,
+              );
+              final remoteTiles = <Widget>[
                 _Tile(
                   isMe: false,
                   username: '@${widget.username}',
@@ -491,8 +490,26 @@ class _CallScreenState extends ConsumerState<CallScreen> {
                     hasVideo: false,
                     hasAudio: true,
                   ),
-              ],
-            ),
+              ];
+              // Active video: remote fills the screen and the local
+              // preview floats as a draggable corner PiP. The renderer
+              // guards above (mediaReady / rendererInitialized) and the
+              // engine teardown order are unchanged.
+              if (localVideoReady) {
+                return Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    CallParticipantGrid(tiles: remoteTiles),
+                    DraggablePipOverlay(
+                      topInset: 8,
+                      bottomInset: 8,
+                      child: myTile,
+                    ),
+                  ],
+                );
+              }
+              return CallParticipantGrid(tiles: [myTile, ...remoteTiles]);
+            }),
           ),
           _ControlBar(
             colors: colors,
@@ -604,8 +621,7 @@ class _AddPersonSheetState extends ConsumerState<_AddPersonSheet> {
                         button: true,
                         label: 'Invite @${user.username}',
                         child: InkWell(
-                          onTap: () =>
-                              Navigator.of(context).pop(user.username),
+                          onTap: () => Navigator.of(context).pop(user.username),
                           child: Container(
                             constraints: const BoxConstraints(minHeight: 56),
                             padding: const EdgeInsets.symmetric(
@@ -758,8 +774,8 @@ class _Tile extends StatelessWidget {
                   if (!hasAudio)
                     Icon(Icons.mic_off, size: 16, color: colors.dangerRed)
                   else
-                    Icon(Icons.mic, size: 16, color: colors.textSecondary)
-                  ,const SizedBox(width: 4),
+                    Icon(Icons.mic, size: 16, color: colors.textSecondary),
+                  const SizedBox(width: 4),
                   if (hasVideo)
                     Icon(Icons.videocam, size: 16, color: colors.successGreen),
                 ],
@@ -850,7 +866,8 @@ class _ControlBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: AppSpacing.sm, vertical: AppSpacing.md),
+        padding: const EdgeInsets.symmetric(
+            horizontal: AppSpacing.sm, vertical: AppSpacing.md),
         decoration: BoxDecoration(
           color: colors.bgSurface,
           border: Border(top: BorderSide(color: colors.borderSubtle)),
