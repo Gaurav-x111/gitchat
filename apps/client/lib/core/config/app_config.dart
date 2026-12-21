@@ -72,7 +72,7 @@ class AppConfig {
     );
     return '$githubAuthorizeUrl?client_id=$githubClientId'
         '&redirect_uri=$redirect'
-        '&scope=read%3Auser%20user%3Aemail%20repo%20notifications%20workflow'
+        '&scope=read%3Auser%20user%3Aemail%20public_repo%20notifications'
         '&state=${Uri.encodeComponent(state)}';
   }
 

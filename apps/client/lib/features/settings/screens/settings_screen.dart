@@ -531,7 +531,7 @@ class SettingsScreen extends ConsumerWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'Paste a GitHub personal access token with repo scope. '
+              'Paste a GitHub personal access token with public_repo scope (add repo only if you want private repos). '
               'It is stored only on this device.',
             ),
             const SizedBox(height: AppSpacing.md),
