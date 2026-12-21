@@ -41,8 +41,10 @@ android {
         // Keep >= 23 for core library desugaring (and >= 24 for iroh_flutter).
         minSdk = maxOf(24, flutter.minSdkVersion)
         targetSdk = flutter.targetSdkVersion
-        ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+        if (project.findProperty("split-per-abi")?.toString()?.toBoolean() != true) {
+            ndk {
+                abiFilters += listOf("arm64-v8a", "x86_64")
+            }
         }
         // Uses the version code from pubspec.yaml. When using split APKs, 1000 * ABI_VERSION
         // is added automatically by Flutter. (https://developer.android.com/studio/build/configure-apk-splits#configure-APK-versions)
