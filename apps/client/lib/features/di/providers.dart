@@ -629,14 +629,47 @@ class LinkMeta {
 }
 
 List<PostMediaItem> _parsePostMedia(dynamic raw) {
-  if (raw is! List) return const <PostMediaItem>[];
   final out = <PostMediaItem>[];
-  for (final entry in raw) {
+  void addEntry(dynamic entry) {
     if (entry is Map) {
       final item = PostMediaItem.fromJson(entry.cast<String, dynamic>());
-      if (item.url.isNotEmpty) out.add(item);
-    } else if (entry is String && entry.isNotEmpty) {
-      out.add(PostMediaItem(url: entry));
+      if (item.url.trim().isNotEmpty) out.add(item);
+    } else if (entry is String) {
+      final url = entry.trim();
+      if (url.isEmpty) return;
+      final lower = url.toLowerCase();
+      final isGif = lower.startsWith('data:image/gif') ||
+          (Uri.tryParse(url)?.path.toLowerCase().endsWith('.gif') ?? false);
+      out.add(PostMediaItem(url: url, type: isGif ? 'gif' : 'image'));
+    }
+  }
+
+  if (raw is List) {
+    for (final entry in raw) {
+      addEntry(entry);
+    }
+  } else if (raw is Map) {
+    addEntry(raw);
+  } else if (raw is String) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return const <PostMediaItem>[];
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is List || decoded is Map) return _parsePostMedia(decoded);
+      } on Object {
+        // Not JSON: fall through to delimiter parsing below.
+      }
+    }
+    for (final chunk in trimmed.split(RegExp(r'[\n|]+'))) {
+      // Split on commas only when the next token starts a URL/data URI/path;
+      // data URIs contain a comma before their base64 payload and must stay
+      // intact. Supports comma-, newline-, and pipe-delimited media lists.
+      final parts =
+          chunk.trim().split(RegExp(r',\s*(?=(?:https?://|data:|/))'));
+      for (final part in parts) {
+        addEntry(part);
+      }
     }
   }
   return out;
@@ -701,11 +734,42 @@ class ExplorePost {
   final bool isLiked;
   final bool savedByMe;
 
+  /// Ordered media for rendering/uploading, falling back to legacy single
+  /// `imageUrl` / `gifUrl` fields when no explicit media list is present.
+  List<PostMediaItem> get effectiveMedia {
+    if (media.isNotEmpty) return media;
+    final out = <PostMediaItem>[];
+    final image = imageUrl?.trim();
+    if (image != null && image.isNotEmpty) {
+      out.add(PostMediaItem(url: image, type: 'image'));
+    }
+    final gif = gifUrl?.trim();
+    if (gif != null && gif.isNotEmpty) {
+      out.add(PostMediaItem(url: gif, type: 'gif'));
+    }
+    return out;
+  }
+
   factory ExplorePost.fromJson(Map<String, dynamic> json) {
     final mediaType = json['media_type'] as String?;
     final mediaUrl = (json['media_url'] as String?) ??
         (json['image_url'] as String?) ??
         (json['gif_url'] as String?);
+    final imageUrl = json['image_url'] as String? ??
+        (mediaType == 'photo' ? mediaUrl : null);
+    final gifUrl =
+        json['gif_url'] as String? ?? (mediaType == 'gif' ? mediaUrl : null);
+    final parsedMedia = _parsePostMedia(json['media'] ??
+        json['media_urls'] ??
+        json['mediaUrls'] ??
+        json['images'] ??
+        json['attachments']);
+    final fallbackMedia = <PostMediaItem>[
+      if (imageUrl != null && imageUrl.trim().isNotEmpty)
+        PostMediaItem(url: imageUrl.trim(), type: 'image'),
+      if (gifUrl != null && gifUrl.trim().isNotEmpty)
+        PostMediaItem(url: gifUrl.trim(), type: 'gif'),
+    ];
     return ExplorePost(
       id: json['id'] as String? ?? '',
       authorId: (json['author_id'] ?? json['authorId'])?.toString(),
@@ -714,11 +778,9 @@ class ExplorePost {
           json['username'] as String? ??
           '',
       content: json['content'] as String? ?? json['body'] as String? ?? '',
-      imageUrl: json['image_url'] as String? ??
-          (mediaType == 'photo' ? mediaUrl : null),
-      gifUrl:
-          json['gif_url'] as String? ?? (mediaType == 'gif' ? mediaUrl : null),
-      media: _parsePostMedia(json['media']),
+      imageUrl: imageUrl,
+      gifUrl: gifUrl,
+      media: parsedMedia.isNotEmpty ? parsedMedia : fallbackMedia,
       linkMeta: json['link_meta'] != null
           ? LinkMeta.fromJson(
               (json['link_meta'] as Map).cast<String, dynamic>())
@@ -1016,22 +1078,63 @@ class ExploreFeedNotifier extends StateNotifier<ExploreFeedState> {
     required String content,
     String? imageUrl,
     String? gifUrl,
+    List<PostMediaItem>? media,
     LinkMeta? link,
   }) async {
+    final explicitMedia = <PostMediaItem>[
+      for (final item in media ?? const <PostMediaItem>[])
+        if (item.url.trim().isNotEmpty)
+          PostMediaItem(
+            url: item.url.trim(),
+            caption: item.caption,
+            type: item.type.toLowerCase() == 'gif' ? 'gif' : 'image',
+            width: item.width,
+            height: item.height,
+          ),
+    ].take(10).toList();
+    final normalizedMedia = explicitMedia.isNotEmpty
+        ? explicitMedia
+        : <PostMediaItem>[
+            if (imageUrl != null && imageUrl.trim().isNotEmpty)
+              PostMediaItem(url: imageUrl.trim(), type: 'image'),
+            if (gifUrl != null && gifUrl.trim().isNotEmpty)
+              PostMediaItem(url: gifUrl.trim(), type: 'gif'),
+          ];
+    String? firstImage;
+    String? firstGif;
+    for (final item in normalizedMedia) {
+      if (item.type == 'gif') {
+        firstGif ??= item.url;
+      } else {
+        firstImage ??= item.url;
+      }
+    }
+    final imgText = imageUrl?.trim();
+    if (firstImage == null && imgText != null && imgText.isNotEmpty) {
+      firstImage = imgText;
+    }
+    final gifText = gifUrl?.trim();
+    if (firstGif == null && gifText != null && gifText.isNotEmpty) {
+      firstGif = gifText;
+    }
+    final mediaType = firstImage != null
+        ? 'photo'
+        : firstGif != null
+            ? 'gif'
+            : link != null
+                ? 'link'
+                : 'none';
+    final primaryMediaUrl = firstImage ?? firstGif;
     state = state.copyWith(isPublishing: true, clearError: true);
     try {
       final response =
           await _client.post<Map<String, dynamic>>('/explore/posts', data: {
         'author_username': _username,
         'body': content,
-        'media_type': imageUrl != null
-            ? 'photo'
-            : gifUrl != null
-                ? 'gif'
-                : link != null
-                    ? 'link'
-                    : 'none',
-        if (imageUrl != null || gifUrl != null) 'media_url': imageUrl ?? gifUrl,
+        'media_type': mediaType,
+        if (primaryMediaUrl != null) 'media_url': primaryMediaUrl,
+        if (explicitMedia.isNotEmpty)
+          'media': [for (final item in explicitMedia) item.toJson()],
         'link_json': link == null
             ? null
             : {

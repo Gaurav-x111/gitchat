@@ -25,10 +25,12 @@ class _CreatePostPageState extends ConsumerState<CreatePostPage> {
   final _gifUrl = TextEditingController();
   final _linkUrl = TextEditingController();
   final _linkTitle = TextEditingController();
+  final List<_StagedMedia> _stagedMedia = <_StagedMedia>[];
   bool _showExtras = false;
   String _previewUrl = '';
 
   static const _maxChars = 2000;
+  static const _maxMediaItems = 10;
 
   void _onBodyChanged() => setState(() {});
 
@@ -64,14 +66,25 @@ class _CreatePostPageState extends ConsumerState<CreatePostPage> {
 
   Future<void> _pickLocalMedia({required bool gif}) async {
     try {
+      if (_stagedMedia.length >= _maxMediaItems) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('You can attach up to $_maxMediaItems images.'),
+          ),
+        );
+        return;
+      }
       final media = await pickLocalImage();
       if (media == null || !mounted) return;
+      final isGif =
+          gif || media.dataUri.toLowerCase().startsWith('data:image/gif');
       setState(() {
-        if (gif) {
-          _gifUrl.text = media.dataUri;
-        } else {
-          _imageUrl.text = media.dataUri;
-        }
+        _stagedMedia.add(_StagedMedia(
+          source: media.dataUri,
+          name: media.name,
+          isGif: isGif,
+          sizeLabel: media.sizeLabel,
+        ));
       });
     } on Object catch (e) {
       if (mounted) {
@@ -83,18 +96,28 @@ class _CreatePostPageState extends ConsumerState<CreatePostPage> {
   }
 
   Future<String> _resolveMedia(String value) async {
-    if (!isDataImage(value)) return value;
+    final trimmed = value.trim();
+    if (!isDataImage(trimmed)) return trimmed;
     try {
-      final response = await ref.read(dioClientProvider).post<Map<String, dynamic>>(
+      final match = RegExp(r'^data:([^;,]+)[^,]*,').firstMatch(trimmed);
+      final contentType = match?.group(1) ?? 'image/jpeg';
+      final comma = trimmed.indexOf(',');
+      final dataBase64 = comma >= 0 ? trimmed.substring(comma + 1) : trimmed;
+      final response =
+          await ref.read(dioClientProvider).post<Map<String, dynamic>>(
         '/media/upload',
-        data: {'data': value},
+        data: {
+          'data': trimmed,
+          'dataBase64': dataBase64,
+          'contentType': contentType,
+        },
       );
       final url = response.data?['url'] ?? response.data?['media_url'];
       if (url is String && url.isNotEmpty) return url;
     } on Object catch (_) {
       // Older workers have no upload route; the data URI still renders inline.
     }
-    return value;
+    return trimmed;
   }
 
   Future<void> _pickGif() async {
@@ -106,8 +129,8 @@ class _CreatePostPageState extends ConsumerState<CreatePostPage> {
       backgroundColor: colors.bgSurface,
       isScrollControlled: true,
       shape: RoundedRectangleBorder(
-        borderRadius:
-            const BorderRadius.vertical(top: Radius.circular(AppSpacing.cardRadius)),
+        borderRadius: const BorderRadius.vertical(
+            top: Radius.circular(AppSpacing.cardRadius)),
         side: BorderSide(color: colors.borderSubtle),
       ),
       builder: (_) => _GifPickerSheet(colors: colors),
@@ -119,8 +142,39 @@ class _CreatePostPageState extends ConsumerState<CreatePostPage> {
     final text = _body.text.trim();
     if (text.isEmpty || text.length > _maxChars) return;
 
-    final image = await _resolveMedia(_imageUrl.text.trim());
-    final gif = await _resolveMedia(_gifUrl.text.trim());
+    final media = <PostMediaItem>[];
+    for (final staged in _stagedMedia) {
+      if (media.length >= _maxMediaItems) break;
+      final resolved = await _resolveMedia(staged.source);
+      if (resolved.isNotEmpty) {
+        media.add(PostMediaItem(
+          url: resolved,
+          type: staged.isGif ? 'gif' : 'image',
+        ));
+      }
+    }
+    Future<void> appendUrl(String raw, String type) async {
+      if (media.length >= _maxMediaItems) return;
+      final value = raw.trim();
+      if (value.isEmpty) return;
+      final resolved = await _resolveMedia(value);
+      if (resolved.isEmpty) return;
+      if (media.any((item) => item.url == resolved)) return;
+      media.add(PostMediaItem(url: resolved, type: type));
+    }
+
+    await appendUrl(_imageUrl.text, 'image');
+    await appendUrl(_gifUrl.text, 'gif');
+    String? image;
+    String? gif;
+    for (final item in media) {
+      if (item.type == 'gif') {
+        gif ??= item.url;
+      } else {
+        image ??= item.url;
+      }
+    }
+
     final linkUrl = _linkUrl.text.trim();
     final customTitle = _linkTitle.text.trim();
     LinkMeta? link;
@@ -130,7 +184,8 @@ class _CreatePostPageState extends ConsumerState<CreatePostPage> {
           : null;
       link = LinkMeta(
         url: previewed?.url ?? linkUrl,
-        title: customTitle.isEmpty ? (previewed?.title ?? linkUrl) : customTitle,
+        title:
+            customTitle.isEmpty ? (previewed?.title ?? linkUrl) : customTitle,
         description: previewed?.description,
         imageUrl: previewed?.imageUrl,
       );
@@ -139,8 +194,9 @@ class _CreatePostPageState extends ConsumerState<CreatePostPage> {
     try {
       await ref.read(exploreFeedNotifierProvider.notifier).createPost(
             content: text,
-            imageUrl: image.isEmpty ? null : image,
-            gifUrl: gif.isEmpty ? null : gif,
+            imageUrl: image,
+            gifUrl: gif,
+            media: media.isEmpty ? null : media,
             link: link,
           );
       if (mounted) {
@@ -149,7 +205,9 @@ class _CreatePostPageState extends ConsumerState<CreatePostPage> {
         );
         context.pop();
         // Refresh feed from server so the new post appears with canonical data
-        await ref.read(exploreFeedNotifierProvider.notifier).fetchFeed(refresh: true);
+        await ref
+            .read(exploreFeedNotifierProvider.notifier)
+            .fetchFeed(refresh: true);
       }
     } on Object catch (e) {
       if (mounted) {
@@ -241,6 +299,26 @@ class _CreatePostPageState extends ConsumerState<CreatePostPage> {
                         onGifTap: () => _pickLocalMedia(gif: true),
                         onCodeTap: () => _showCodeEditor(),
                       ),
+                      if (_stagedMedia.isNotEmpty) ...[
+                        const SizedBox(height: AppSpacing.md),
+                        Text(
+                          '${_stagedMedia.length}/$_maxMediaItems attached — tap an image to add more',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                        const SizedBox(height: AppSpacing.sm),
+                        Wrap(
+                          spacing: AppSpacing.sm,
+                          runSpacing: AppSpacing.sm,
+                          children: [
+                            for (var i = 0; i < _stagedMedia.length; i++)
+                              _StagedMediaPreview(
+                                media: _stagedMedia[i],
+                                onRemove: () =>
+                                    setState(() => _stagedMedia.removeAt(i)),
+                              ),
+                          ],
+                        ),
+                      ],
                       Row(
                         children: [
                           Text('${_body.text.length}/$_maxChars',
@@ -270,10 +348,9 @@ class _CreatePostPageState extends ConsumerState<CreatePostPage> {
                                 style: Theme.of(context).textTheme.bodyMedium),
                           ),
                           IconButton(
-                            icon: Icon(
-                                _showExtras
-                                    ? Icons.expand_less
-                                    : Icons.expand_more),
+                            icon: Icon(_showExtras
+                                ? Icons.expand_less
+                                : Icons.expand_more),
                             onPressed: () =>
                                 setState(() => _showExtras = !_showExtras),
                           ),
@@ -286,12 +363,15 @@ class _CreatePostPageState extends ConsumerState<CreatePostPage> {
                             OutlinedButton.icon(
                               onPressed: () => _pickLocalMedia(gif: false),
                               icon: const Icon(Icons.upload_file, size: 18),
-                              label: const Text('Upload image'),
+                              label: Text(_stagedMedia.isEmpty
+                                  ? 'Upload image'
+                                  : 'Upload another image'),
                             ),
                             const SizedBox(width: AppSpacing.sm),
                             OutlinedButton.icon(
                               onPressed: () => _pickLocalMedia(gif: true),
-                              icon: const Icon(Icons.gif_box_outlined, size: 18),
+                              icon:
+                                  const Icon(Icons.gif_box_outlined, size: 18),
                               label: const Text('Upload GIF'),
                             ),
                           ],
@@ -344,7 +424,8 @@ class _CreatePostPageState extends ConsumerState<CreatePostPage> {
                           alignment: Alignment.centerLeft,
                           child: OutlinedButton.icon(
                             onPressed: _previewLink,
-                            icon: const Icon(Icons.visibility_outlined, size: 18),
+                            icon:
+                                const Icon(Icons.visibility_outlined, size: 18),
                             label: const Text('Preview'),
                           ),
                         ),
@@ -366,7 +447,8 @@ class _CreatePostPageState extends ConsumerState<CreatePostPage> {
                   ),
                 ),
                 const SizedBox(height: AppSpacing.xl),
-                _ActionBar(colors: colors, onPublish: canPublish ? _publish : null),
+                _ActionBar(
+                    colors: colors, onPublish: canPublish ? _publish : null),
               ],
             ),
           ),
@@ -374,6 +456,77 @@ class _CreatePostPageState extends ConsumerState<CreatePostPage> {
       ),
     );
   }
+}
+
+class _StagedMedia {
+  const _StagedMedia({
+    required this.source,
+    required this.name,
+    required this.isGif,
+    required this.sizeLabel,
+  });
+
+  final String source;
+  final String name;
+  final bool isGif;
+  final String sizeLabel;
+}
+
+class _StagedMediaPreview extends StatelessWidget {
+  const _StagedMediaPreview({
+    required this.media,
+    required this.onRemove,
+  });
+
+  final _StagedMedia media;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+        width: 72,
+        child: Stack(
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(AppSpacing.xs),
+              child: LocalMediaImage(
+                source: media.source,
+                width: 72,
+                height: 72,
+                fit: BoxFit.cover,
+              ),
+            ),
+            if (media.isGif)
+              const Positioned(
+                left: 4,
+                bottom: 4,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: Colors.black54,
+                    borderRadius: BorderRadius.all(Radius.circular(4)),
+                  ),
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                    child: Text('GIF',
+                        style: TextStyle(color: Colors.white, fontSize: 9)),
+                  ),
+                ),
+              ),
+            Positioned(
+              top: 0,
+              right: 0,
+              child: IconButton(
+                tooltip: 'Remove ${media.name} (${media.sizeLabel})',
+                constraints:
+                    const BoxConstraints.tightFor(width: 24, height: 24),
+                padding: EdgeInsets.zero,
+                icon: const Icon(Icons.close, size: 14, color: Colors.white),
+                style: IconButton.styleFrom(backgroundColor: Colors.black54),
+                onPressed: onRemove,
+              ),
+            ),
+          ],
+        ),
+      );
 }
 
 class _LocalMediaPreview extends StatelessWidget {
@@ -399,7 +552,8 @@ class _LocalMediaPreview extends StatelessWidget {
             ),
           ),
           const SizedBox(width: AppSpacing.sm),
-          Expanded(child: Text(label, style: Theme.of(context).textTheme.bodySmall)),
+          Expanded(
+              child: Text(label, style: Theme.of(context).textTheme.bodySmall)),
           IconButton(
             tooltip: 'Remove',
             icon: const Icon(Icons.close, size: 16),
@@ -462,8 +616,7 @@ class _GifPickerSheet extends ConsumerWidget {
               ),
               data: (urls) => GridView.builder(
                 padding: const EdgeInsets.all(AppSpacing.lg),
-                gridDelegate:
-                    const SliverGridDelegateWithFixedCrossAxisCount(
+                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                   crossAxisCount: 2,
                   mainAxisSpacing: AppSpacing.md,
                   crossAxisSpacing: AppSpacing.md,
@@ -474,8 +627,7 @@ class _GifPickerSheet extends ConsumerWidget {
                   final url = urls[index];
                   return InkWell(
                     onTap: () => Navigator.of(context).pop(url),
-                    borderRadius:
-                        BorderRadius.circular(AppSpacing.inputRadius),
+                    borderRadius: BorderRadius.circular(AppSpacing.inputRadius),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -615,29 +767,29 @@ class _ActionChips extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Row(
-    children: [
-      _ActionChip(
-        icon: Icons.image_outlined,
-        label: 'Image',
-        onTap: onImageTap,
-        colors: colors,
-      ),
-      const SizedBox(width: AppSpacing.sm),
-      _ActionChip(
-        icon: Icons.gif_box_outlined,
-        label: 'GIF',
-        onTap: onGifTap,
-        colors: colors,
-      ),
-      const SizedBox(width: AppSpacing.sm),
-      _ActionChip(
-        icon: Icons.code_outlined,
-        label: 'Code',
-        onTap: onCodeTap,
-        colors: colors,
-      ),
-    ],
-  );
+        children: [
+          _ActionChip(
+            icon: Icons.image_outlined,
+            label: 'Image',
+            onTap: onImageTap,
+            colors: colors,
+          ),
+          const SizedBox(width: AppSpacing.sm),
+          _ActionChip(
+            icon: Icons.gif_box_outlined,
+            label: 'GIF',
+            onTap: onGifTap,
+            colors: colors,
+          ),
+          const SizedBox(width: AppSpacing.sm),
+          _ActionChip(
+            icon: Icons.code_outlined,
+            label: 'Code',
+            onTap: onCodeTap,
+            colors: colors,
+          ),
+        ],
+      );
 }
 
 class _ActionChip extends StatelessWidget {
@@ -655,20 +807,21 @@ class _ActionChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => FilterChip(
-    label: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(icon, size: 16, color: colors.textPrimary),
-        const SizedBox(width: 4),
-        Text(label, style: TextStyle(fontSize: 11, color: colors.textPrimary)),
-      ],
-    ),
-    selected: true,
-    onSelected: (_) => onTap(),
-    backgroundColor: colors.bgElevated,
-    checkmarkColor: colors.accentBlue,
-    labelPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-  );
+        label: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 16, color: colors.textPrimary),
+            const SizedBox(width: 4),
+            Text(label,
+                style: TextStyle(fontSize: 11, color: colors.textPrimary)),
+          ],
+        ),
+        selected: true,
+        onSelected: (_) => onTap(),
+        backgroundColor: colors.bgElevated,
+        checkmarkColor: colors.accentBlue,
+        labelPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      );
 }
 
 class _ActionBar extends StatelessWidget {
@@ -682,15 +835,15 @@ class _ActionBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Row(
-    mainAxisAlignment: MainAxisAlignment.end,
-    children: [
-      FilledButton.icon(
-        onPressed: onPublish,
-        icon: const Icon(Icons.send, size: 18),
-        label: Text(onPublish != null ? 'Publish' : ''),
-      ),
-    ],
-  );
+        mainAxisAlignment: MainAxisAlignment.end,
+        children: [
+          FilledButton.icon(
+            onPressed: onPublish,
+            icon: const Icon(Icons.send, size: 18),
+            label: Text(onPublish != null ? 'Publish' : ''),
+          ),
+        ],
+      );
 }
 
 class _Field extends StatelessWidget {

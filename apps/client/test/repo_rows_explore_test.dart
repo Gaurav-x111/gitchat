@@ -1,6 +1,7 @@
-// Explore 360dp single-line segment labels + composer placeholder, and
-// Repository Detail rows opening their sheets (Releases+APK, Issues,
-// Pull Requests, Actions, Agents/Bots, Branch switch, Commits).
+// Explore 360dp single-line segment labels + clean header contract (no inline
+// composer, no Timeline/Masonry toggle, Trending Repositories only inside the
+// Activity tab), and Repository Detail rows opening their sheets (Releases+APK,
+// Issues, Pull Requests, Actions, Agents/Bots, Branch switch, Commits).
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -29,8 +30,9 @@ Future<SharedPreferences> _prefs() async {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  testWidgets('Explore filter labels stay on one line at 360dp',
-      (tester) async {
+  testWidgets(
+      'Explore clean header: labels one line, no composer/toggle, '
+      'Trending only on Activity', (tester) async {
     tester.view.physicalSize = const Size(360, 800);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
@@ -60,10 +62,43 @@ void main() {
     expect(mentions.overflow, TextOverflow.ellipsis);
     expect(mentions.style!.fontSize, 12.5);
 
-    final placeholder =
-        tester.widget<Text>(find.text('Share code, images, GIFs, or updates...'));
-    expect(placeholder.maxLines, 1);
-    expect(placeholder.overflow, TextOverflow.ellipsis);
+    // No inline composer: the FAB is the single create-post trigger.
+    expect(find.text('Share code, images, GIFs, or updates...'), findsNothing);
+    expect(find.byTooltip('Create post'), findsOneWidget);
+
+    // No Timeline/Masonry layout toggle; Feed renders in Timeline by default.
+    expect(find.text('Timeline'), findsNothing);
+    expect(find.text('Masonry'), findsNothing);
+    expect(find.text('Nothing here yet'), findsOneWidget);
+
+    // Trending Repositories is not in the main Explore header.
+    expect(find.text('Trending Repositories'), findsNothing);
+
+    // It lives only inside the Activity tab.
+    await tester.tap(find.text('Activity'));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    expect(find.text('Trending Repositories'), findsOneWidget);
+
+    await tester.tap(find.text('Feed'));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Trending Repositories'), findsNothing);
+
+    await tester.tap(find.text('Mentions'));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Trending Repositories'), findsNothing);
+
+    await tester.tap(find.text('Saved'));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Trending Repositories'), findsNothing);
 
     expect(tester.takeException(), isNull);
     // Dispose the tree so bot-socket/retry timers don't hang the test.
@@ -95,7 +130,8 @@ void main() {
               'body': 'release notes here',
               'prerelease': false,
               'published_at': '2026-12-01T00:00:00Z',
-              'html_url': 'https://github.com/alice/gitchat/releases/tag/v2.0.0',
+              'html_url':
+                  'https://github.com/alice/gitchat/releases/tag/v2.0.0',
               'assets': [
                 {
                   'id': 9,
@@ -197,8 +233,14 @@ void main() {
         return {
           'ok': true,
           'branches': [
-            {'name': 'main', 'commit': {'sha': 'aaa'}},
-            {'name': 'dev', 'commit': {'sha': 'bbb'}},
+            {
+              'name': 'main',
+              'commit': {'sha': 'aaa'}
+            },
+            {
+              'name': 'dev',
+              'commit': {'sha': 'bbb'}
+            },
           ],
         };
       }
@@ -215,7 +257,8 @@ void main() {
               'name': 'README.md',
               'path': 'README.md',
               'type': 'file',
-              'download_url': 'https://raw.githubusercontent.com/alice/gitchat/main/README.md',
+              'download_url':
+                  'https://raw.githubusercontent.com/alice/gitchat/main/README.md',
             },
           ],
         };
@@ -301,8 +344,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 10));
   });
 
-  testWidgets('Actions and Agents/Bots rows open their sheets',
-      (tester) async {
+  testWidgets('Actions and Agents/Bots rows open their sheets', (tester) async {
     await pumpRepo(tester);
 
     await tester.ensureVisible(find.text('Actions'));
@@ -375,4 +417,3 @@ void main() {
     await tester.pump(const Duration(milliseconds: 10));
   });
 }
-

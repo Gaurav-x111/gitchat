@@ -66,7 +66,8 @@ class _ExploreReposScreenState extends ConsumerState<ExploreReposScreen> {
     await Clipboard.setData(ClipboardData(text: repo.htmlUrl));
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Repository link copied — paste into a chat')),
+      const SnackBar(
+          content: Text('Repository link copied — paste into a chat')),
     );
   }
 
@@ -77,13 +78,13 @@ class _ExploreReposScreenState extends ConsumerState<ExploreReposScreen> {
         : AppColors.light;
     final trending = ref.watch(trendingRepositoriesProvider(_language));
     final live = _query.isNotEmpty
-        ? ref.watch(
-            githubRepoSearchProvider((query: _query, username: null)))
+        ? ref.watch(githubRepoSearchProvider((query: _query, username: null)))
         : null;
     final repos = live ?? trending;
     Future<void> refresh() async {
       if (live != null) {
-        ref.invalidate(githubRepoSearchProvider((query: _query, username: null)));
+        ref.invalidate(
+            githubRepoSearchProvider((query: _query, username: null)));
       } else {
         ref.invalidate(trendingRepositoriesProvider(_language));
       }
@@ -297,7 +298,8 @@ class _ExploreReposScreenState extends ConsumerState<ExploreReposScreen> {
                           trailing: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              StarButton(fullName: repo.fullName, compact: true),
+                              StarButton(
+                                  fullName: repo.fullName, compact: true),
                               IconButton(
                                 tooltip: 'Share to Chat',
                                 icon: Icon(Icons.share_outlined,

@@ -28,8 +28,7 @@ class Mention {
         mentionedUsername: json['mentioned_username'] as String? ?? '',
         authorUsername: json['author_username'] as String? ?? '',
         isRead: json['is_read'] as bool? ?? false,
-        createdAt: _parseCreatedAt(
-          json['created_at'] ?? json['createdAt']),
+        createdAt: _parseCreatedAt(json['created_at'] ?? json['createdAt']),
       );
 
   static DateTime _parseCreatedAt(dynamic value) {
@@ -183,14 +182,14 @@ final gifPickerProvider = FutureProvider<List<String>>((ref) async {
   if (tenorApiKey.isEmpty) return devGifUrls;
   try {
     final response = await ref.watch(dioClientProvider).raw.get<dynamic>(
-          'https://tenor.googleapis.com/v2/search',
-          queryParameters: {
-            'q': 'developer code',
-            'key': tenorApiKey,
-            'limit': 12,
-            'media_filter': 'gif',
-          },
-        );
+      'https://tenor.googleapis.com/v2/search',
+      queryParameters: {
+        'q': 'developer code',
+        'key': tenorApiKey,
+        'limit': 12,
+        'media_filter': 'gif',
+      },
+    );
     final results = (response.data?['results'] as List?) ?? const [];
     final urls = results
         .whereType<Map>()

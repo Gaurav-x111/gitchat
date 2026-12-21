@@ -17,6 +17,7 @@ import '../../../core/widgets/local_media_image.dart';
 import '../../../core/widgets/suggestion_field.dart';
 import '../../di/providers.dart';
 import '../widgets/post_card.dart';
+import '../widgets/post_media_view.dart';
 
 /// A picked-but-not-yet-posted comment attachment. Exactly one of
 /// [dataUri] (local image/GIF), [fileBase64] (generic file), or
@@ -712,16 +713,32 @@ class _CommentTile extends StatelessWidget {
                   ),
                   if (comment.hasImageMedia) ...[
                     const SizedBox(height: AppSpacing.sm),
-                    ClipRRect(
-                      borderRadius:
-                          BorderRadius.circular(AppSpacing.inputRadius),
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxHeight: 220),
-                        child: LocalMediaImage(
-                          source: resolveServerMediaUrl(comment.mediaUrl!),
-                          width: 800,
-                          height: 220,
-                          fit: BoxFit.contain,
+                    GestureDetector(
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => FullScreenMediaViewer(
+                            media: <PostMediaItem>[
+                              PostMediaItem(
+                                url: comment.mediaUrl!,
+                                type: comment.mediaType == 'gif'
+                                    ? 'gif'
+                                    : 'image',
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      child: ClipRRect(
+                        borderRadius:
+                            BorderRadius.circular(AppSpacing.inputRadius),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 220),
+                          child: LocalMediaImage(
+                            source: resolveServerMediaUrl(comment.mediaUrl!),
+                            width: 800,
+                            height: 220,
+                            fit: BoxFit.contain,
+                          ),
                         ),
                       ),
                     ),

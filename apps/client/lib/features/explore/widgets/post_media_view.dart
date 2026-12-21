@@ -11,6 +11,26 @@ import '../../../core/theme/app_spacing.dart';
 import '../../../core/widgets/local_media_image.dart';
 import '../../di/providers.dart';
 
+/// Backwards-compatible public name for the post media widget. Renders the
+/// compact inline preview (cropped single image or swipeable PageView
+/// carousel for multiple attachments) and opens [FullScreenMediaViewer] on tap.
+class PostMediaView extends StatelessWidget {
+  const PostMediaView({
+    super.key,
+    required this.media,
+    this.heroTagPrefix,
+  });
+
+  final List<PostMediaItem> media;
+  final String? heroTagPrefix;
+
+  @override
+  Widget build(BuildContext context) => PostMediaCarousel(
+        media: media,
+        heroTagPrefix: heroTagPrefix,
+      );
+}
+
 /// Timeline media: cropped preview, swipeable when >1 item.
 class PostMediaCarousel extends StatefulWidget {
   const PostMediaCarousel({
@@ -59,29 +79,32 @@ class _PostMediaCarouselState extends State<PostMediaCarousel> {
     final items = widget.media;
     if (items.isEmpty) return const SizedBox.shrink();
     if (items.length == 1) {
-      Widget image = AspectRatio(
-        aspectRatio: 4 / 3,
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(AppSpacing.inputRadius),
-          child: LayoutBuilder(
-            builder: (context, constraints) => LocalMediaImage(
-              source: items.first.url,
-              fit: BoxFit.cover,
-              width: constraints.maxWidth > 1080 ? 1080 : constraints.maxWidth,
+      Widget image = GestureDetector(
+        onTap: () => _openViewer(0),
+        child: _MediaPreviewFrame(
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(AppSpacing.inputRadius),
+            child: LayoutBuilder(
+              builder: (context, constraints) => LocalMediaImage(
+                source: resolveServerMediaUrl(items.first.url),
+                fit: BoxFit.cover,
+                height: constraints.maxHeight,
+                width:
+                    constraints.maxWidth > 1080 ? 1080 : constraints.maxWidth,
+              ),
             ),
           ),
         ),
       );
       final tags = _heroTags();
       if (tags != null) image = Hero(tag: tags.first, child: image);
-      return GestureDetector(onTap: () => _openViewer(0), child: image);
+      return image;
     }
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        AspectRatio(
-          aspectRatio: 4 / 3,
+        _MediaPreviewFrame(
           child: Stack(
             children: [
               PageView.builder(
@@ -90,12 +113,12 @@ class _PostMediaCarouselState extends State<PostMediaCarousel> {
                 onPageChanged: (i) => setState(() => _index = i),
                 itemBuilder: (context, i) {
                   Widget image = ClipRRect(
-                    borderRadius:
-                        BorderRadius.circular(AppSpacing.inputRadius),
+                    borderRadius: BorderRadius.circular(AppSpacing.inputRadius),
                     child: LayoutBuilder(
                       builder: (context, constraints) => LocalMediaImage(
-                        source: items[i].url,
+                        source: resolveServerMediaUrl(items[i].url),
                         fit: BoxFit.cover,
+                        height: constraints.maxHeight,
                         width: constraints.maxWidth > 1080
                             ? 1080
                             : constraints.maxWidth,
@@ -123,8 +146,8 @@ class _PostMediaCarouselState extends State<PostMediaCarousel> {
                     borderRadius: BorderRadius.circular(999),
                   ),
                   child: Text('${_index + 1}/${items.length}',
-                      style: const TextStyle(
-                          color: Colors.white, fontSize: 11)),
+                      style:
+                          const TextStyle(color: Colors.white, fontSize: 11)),
                 ),
               ),
             ],
@@ -152,6 +175,29 @@ class _PostMediaCarouselState extends State<PostMediaCarousel> {
       ],
     );
   }
+}
+
+/// Compact 4:3 preview framing, capped so tall/wide feed cards stay easy to
+/// scroll while the full uncropped image is shown in [FullScreenMediaViewer].
+class _MediaPreviewFrame extends StatelessWidget {
+  const _MediaPreviewFrame({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+        builder: (context, constraints) {
+          final width = constraints.maxWidth;
+          final height = width.isFinite
+              ? (width * 0.75).clamp(120.0, 280.0).toDouble()
+              : 240.0;
+          return SizedBox(
+            width: double.infinity,
+            height: height,
+            child: child,
+          );
+        },
+      );
 }
 
 /// Full-screen uncropped viewer starting at [initialIndex].
@@ -239,10 +285,12 @@ class _FullScreenMediaViewerState extends State<FullScreenMediaViewer> {
                           ? Hero(
                               tag: widget.heroTags![i],
                               child: LocalMediaImage(
-                                  source: items[i].url, fit: BoxFit.contain),
+                                  source: resolveServerMediaUrl(items[i].url),
+                                  fit: BoxFit.contain),
                             )
                           : LocalMediaImage(
-                              source: items[i].url, fit: BoxFit.contain),
+                              source: resolveServerMediaUrl(items[i].url),
+                              fit: BoxFit.contain),
                     ),
                   ),
                 ),
@@ -264,6 +312,27 @@ class _FullScreenMediaViewerState extends State<FullScreenMediaViewer> {
             child: Text('${_index + 1}/${items.length}',
                 style: const TextStyle(color: Colors.white, fontSize: 13)),
           ),
+          if (items.length > 1)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: MediaQuery.paddingOf(context).bottom + AppSpacing.lg,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  for (var i = 0; i < items.length; i++)
+                    Container(
+                      width: i == _index ? 18 : 6,
+                      height: 6,
+                      margin: const EdgeInsets.symmetric(horizontal: 2),
+                      decoration: BoxDecoration(
+                        color: i == _index ? Colors.white : Colors.white38,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                    ),
+                ],
+              ),
+            ),
         ],
       ),
     );

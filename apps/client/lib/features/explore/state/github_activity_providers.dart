@@ -61,8 +61,7 @@ class ActivityEventItem {
       actorLogin: actorLogin,
       actorAvatarUrl: actor['avatar_url'] as String?,
       repo: json['repo'] is Map
-          ? GithubRepo.fromJson(
-              (json['repo'] as Map).cast<String, dynamic>())
+          ? GithubRepo.fromJson((json['repo'] as Map).cast<String, dynamic>())
           : null,
       createdAt: created,
     );
@@ -99,15 +98,13 @@ class GithubActivityData {
       events: eventsRaw is List
           ? eventsRaw
               .whereType<Map>()
-              .map((e) => ActivityEventItem.fromJson(
-                  e.cast<String, dynamic>()))
+              .map((e) => ActivityEventItem.fromJson(e.cast<String, dynamic>()))
               .toList()
           : const [],
       recommended: recRaw is List
           ? recRaw
               .whereType<Map>()
-              .map((e) =>
-                  GithubRepo.fromJson(e.cast<String, dynamic>()))
+              .map((e) => GithubRepo.fromJson(e.cast<String, dynamic>()))
               .toList()
           : const [],
     );
@@ -156,8 +153,8 @@ class GithubActivityNotifier
   }
 }
 
-final githubActivityProvider =
-    StateNotifierProvider<GithubActivityNotifier, AsyncValue<GithubActivityData>>(
+final githubActivityProvider = StateNotifierProvider<GithubActivityNotifier,
+    AsyncValue<GithubActivityData>>(
   (ref) => GithubActivityNotifier(
     ref.watch(dioClientProvider),
     ref.watch(sharedPreferencesProvider),
@@ -167,7 +164,8 @@ final githubActivityProvider =
 /// Whether the signed-in user stars [fullName] (`owner/repo`).
 /// Worker: GET /github/repos/:owner/:repo/starred -> {starred}.
 /// Any failure (no token stored) reads as unstarred.
-final repoStarredProvider = FutureProvider.family<bool, String>((ref, fullName) async {
+final repoStarredProvider =
+    FutureProvider.family<bool, String>((ref, fullName) async {
   final parts = fullName.split('/');
   if (parts.length != 2) return false;
   final client = ref.read(dioClientProvider);

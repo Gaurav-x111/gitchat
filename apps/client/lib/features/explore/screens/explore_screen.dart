@@ -17,94 +17,6 @@ import '../widgets/star_button.dart';
 
 enum _ExploreSection { activity, feed, mentions, saved }
 
-/// Prominent social composer bar opening the full Create Post screen.
-class _ComposerBar extends StatelessWidget {
-  const _ComposerBar({required this.colors, required this.onTap});
-
-  final AppColors colors;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) => Semantics(
-        button: true,
-        label: 'Share code, images, GIFs, or updates',
-        child: InkWell(
-          onTap: onTap,
-          borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
-          child: Container(
-            padding: const EdgeInsets.all(AppSpacing.md),
-            decoration: BoxDecoration(
-              color: colors.bgElevated,
-              borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
-              border: Border.all(color: colors.borderSubtle),
-            ),
-            child: Row(
-              children: [
-                Icon(Icons.edit_outlined, color: colors.accentBlue, size: 18),
-                const SizedBox(width: AppSpacing.sm),
-                Expanded(
-                  child: Text(
-                    'Share code, images, GIFs, or updates...',
-                    maxLines: 1,
-                    softWrap: false,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: colors.textSecondary),
-                  ),
-                ),
-                Icon(Icons.image_outlined,
-                    color: colors.textSecondary, size: 18),
-                const SizedBox(width: AppSpacing.sm),
-                Icon(Icons.gif_box_outlined,
-                    color: colors.textSecondary, size: 18),
-                const SizedBox(width: AppSpacing.sm),
-                Icon(Icons.link, color: colors.textSecondary, size: 18),
-              ],
-            ),
-          ),
-        ),
-      );
-}
-
-class _DiscoverCard extends StatelessWidget {
-  const _DiscoverCard();
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = Theme.of(context).brightness == Brightness.dark
-        ? AppColors.dark
-        : AppColors.light;
-    return InkWell(
-      borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
-      onTap: () => context.push('/explore/repos'),
-      child: Container(
-        decoration: BoxDecoration(
-          color: colors.bgElevated,
-          borderRadius: BorderRadius.circular(AppSpacing.cardRadius),
-          border: Border.all(color: colors.borderSubtle),
-        ),
-        padding: const EdgeInsets.all(AppSpacing.lg),
-        child: Row(
-          children: [
-            const Icon(Icons.trending_up, size: 20, color: Colors.amber),
-            const SizedBox(width: AppSpacing.sm),
-            Expanded(
-              child: Text(
-                'Trending Repositories',
-                style: TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                  color: colors.textPrimary,
-                ),
-              ),
-            ),
-            Icon(Icons.chevron_right, color: colors.textSecondary),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
 class ExploreScreen extends ConsumerStatefulWidget {
   const ExploreScreen({super.key});
 
@@ -114,69 +26,66 @@ class ExploreScreen extends ConsumerStatefulWidget {
 
 class _ExploreScreenState extends ConsumerState<ExploreScreen> {
   _ExploreSection _section = _ExploreSection.feed;
-  bool _isMasonry = false;
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).brightness == Brightness.dark
         ? AppColors.dark
         : AppColors.light;
-    final wide = MediaQuery.sizeOf(context).width >=
-        AppSpacing.mobileBreakpoint;
 
     return Scaffold(
       backgroundColor: colors.bgCanvas,
       appBar: AppBar(
         title: const Text('Explore'),
-        actions: [
-          if (wide)
-            IconButton(
-              tooltip: 'Create post',
-              icon: const Icon(Icons.add_outlined),
-              onPressed: () => context.push('/explore/create'),
-            ),
-        ],
       ),
-      floatingActionButton: wide
-          ? null
-          : FloatingActionButton(
-              tooltip: 'Create post',
-              onPressed: () => context.push('/explore/create'),
-              child: const Icon(Icons.add),
-            ),
+      floatingActionButton: FloatingActionButton(
+        tooltip: 'Create post',
+        onPressed: () => context.push('/explore/create'),
+        child: const Icon(Icons.add),
+      ),
       body: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: AppSpacing.feedMaxWidth),
           child: Column(
             children: [
-              const _DiscoverCard(),
-              const SizedBox(height: AppSpacing.sm),
-              _ComposerBar(
-                colors: colors,
-                onTap: () => context.push('/explore/create'),
-              ),
               const SizedBox(height: AppSpacing.sm),
               SegmentedButton<_ExploreSection>(
                 segments: const [
                   ButtonSegment(
                     value: _ExploreSection.activity,
                     icon: Icon(Icons.remove, size: 18),
-                    label: Text('Activity', maxLines: 1, softWrap: false, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5)),
+                    label: Text('Activity',
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12.5)),
                   ),
                   ButtonSegment(
                     value: _ExploreSection.feed,
                     icon: Icon(Icons.public_outlined, size: 18),
-                    label: Text('Feed', maxLines: 1, softWrap: false, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5)),
+                    label: Text('Feed',
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12.5)),
                   ),
                   ButtonSegment(
                     value: _ExploreSection.mentions,
                     icon: Icon(Icons.alternate_email, size: 18),
-                    label: Text('Mentions', maxLines: 1, softWrap: false, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5)),
+                    label: Text('Mentions',
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12.5)),
                   ),
                   ButtonSegment(
                     value: _ExploreSection.saved,
                     icon: Icon(Icons.bookmark_border, size: 18),
-                    label: Text('Saved', maxLines: 1, softWrap: false, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5)),
+                    label: Text('Saved',
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12.5)),
                   ),
                 ],
                 style: const ButtonStyle(
@@ -192,8 +101,6 @@ class _ExploreScreenState extends ConsumerState<ExploreScreen> {
                   }
                 },
               ),
-              const SizedBox(height: AppSpacing.sm),
-              _masonryToggle(colors),
               const SizedBox(height: AppSpacing.sm),
               Expanded(
                 child: Padding(
@@ -211,38 +118,13 @@ class _ExploreScreenState extends ConsumerState<ExploreScreen> {
     );
   }
 
-  Widget _masonryToggle(AppColors c) => SegmentedButton<bool>(
-        segments: const [
-          ButtonSegment(
-            value: false,
-            icon: Icon(Icons.list_outlined, size: 18),
-            label: Text('Timeline', maxLines: 1, softWrap: false, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5)),
-          ),
-          ButtonSegment(
-            value: true,
-            icon: Icon(Icons.grid_on, size: 18),
-            label: Text('Masonry', maxLines: 1, softWrap: false, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5)),
-          ),
-        ],
-        style: const ButtonStyle(
-          padding: WidgetStatePropertyAll(
-              EdgeInsets.symmetric(horizontal: 6)),
-          visualDensity: VisualDensity.compact,
-        ),
-        selected: {_isMasonry},
-        onSelectionChanged: (selection) {
-          setState(() => _isMasonry = selection.first);
-        },
-      );
-
   Widget _buildBody(AppColors c) {
     switch (_section) {
       case _ExploreSection.activity:
         return _ActivityFeed(colors: c, ref: ref);
       case _ExploreSection.feed:
-        return _isMasonry
-            ? _MasonryFeed(colors: c, ref: ref)
-            : _Feed(feed: ref.watch(exploreFeedNotifierProvider), colors: c, ref: ref);
+        return _Feed(
+            feed: ref.watch(exploreFeedNotifierProvider), colors: c, ref: ref);
       case _ExploreSection.mentions:
         return _MentionsList(colors: c, ref: ref);
       case _ExploreSection.saved:
@@ -273,8 +155,9 @@ class _Feed extends StatelessWidget {
         title: 'Could not load the feed',
         detail: feed.error!,
         actionLabel: 'Retry',
-        onAction: () =>
-            ref.read(exploreFeedNotifierProvider.notifier).fetchFeed(refresh: true),
+        onAction: () => ref
+            .read(exploreFeedNotifierProvider.notifier)
+            .fetchFeed(refresh: true),
         colors: colors,
       );
     }
@@ -290,8 +173,9 @@ class _Feed extends StatelessWidget {
     }
 
     return RefreshIndicator(
-      onRefresh: () =>
-          ref.read(exploreFeedNotifierProvider.notifier).fetchFeed(refresh: true),
+      onRefresh: () => ref
+          .read(exploreFeedNotifierProvider.notifier)
+          .fetchFeed(refresh: true),
       child: ListView.builder(
         physics: const AlwaysScrollableScrollPhysics(),
         itemCount: feed.posts.length + (feed.hasMore ? 1 : 0),
@@ -312,12 +196,15 @@ class _Feed extends StatelessWidget {
             login: ref.read(authNotifierProvider).user?.username ?? '',
           );
           return PostCard(
-            onEdit: isAuthored ? () => promptEditPost(context, ref, post) : null,
+            onEdit:
+                isAuthored ? () => promptEditPost(context, ref, post) : null,
             onSave: () => toggleSavePost(context, ref, post.id),
             post: post,
-            onTap: () => context.push('/explore/post/${post.id}?author=${post.authorUsername}'),
-            onLike: () =>
-                ref.read(exploreFeedNotifierProvider.notifier).toggleLike(post.id),
+            onTap: () => context
+                .push('/explore/post/${post.id}?author=${post.authorUsername}'),
+            onLike: () => ref
+                .read(exploreFeedNotifierProvider.notifier)
+                .toggleLike(post.id),
             onComment: () => context
                 .push('/explore/post/${post.id}?author=${post.authorUsername}'),
             onDelete: isAuthored
@@ -799,102 +686,6 @@ class _SavedFeed extends StatelessWidget {
           ),
         );
       },
-    );
-  }
-}
-
-class _MasonryFeed extends StatelessWidget {
-  const _MasonryFeed({required this.colors, required this.ref});
-
-  final AppColors colors;
-  final WidgetRef ref;
-
-  @override
-  Widget build(BuildContext context) {
-    final feed = ref.watch(exploreFeedNotifierProvider);
-    if (feed.isLoading && feed.posts.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
-    }
-    if (feed.error != null && feed.posts.isEmpty) {
-      return _Message(
-        icon: Icons.cloud_off_outlined,
-        title: 'Could not load the feed',
-        detail: feed.error!,
-        actionLabel: 'Retry',
-        onAction: () =>
-            ref.read(exploreFeedNotifierProvider.notifier).fetchFeed(refresh: true),
-        colors: colors,
-      );
-    }
-    if (feed.posts.isEmpty) {
-      return _Message(
-        icon: Icons.public_outlined,
-        title: 'Nothing here yet',
-        detail: 'Be the first developer to share something.',
-        actionLabel: 'Create a post',
-        onAction: () => context.push('/explore/create'),
-        colors: colors,
-      );
-    }
-
-    // NOTE: was GridView with default childAspectRatio (1.0) -> square
-    // ~174x162 cells, but a PostCard's natural height is >370px, causing
-    // "A RenderFlex overflowed by 213 pixels" at post_card.dart Column.
-    // PostCards need unbounded height, so lay out two natural-height
-    // columns inside one scroll view instead of sizing cells.
-    Widget cardFor(ExplorePost post) => PostCard(
-          post: post,
-          onTap: () => context.push('/explore/post/${post.id}?author=${post.authorUsername}'),
-          onLike: () =>
-              ref.read(exploreFeedNotifierProvider.notifier).toggleLike(post.id),
-          onComment: () => context
-              .push('/explore/post/${post.id}?author=${post.authorUsername}'),
-          onSave: () => toggleSavePost(context, ref, post.id),
-          onEdit: post.isAuthoredBy(
-                  userId:
-                      ref.read(authNotifierProvider).user?.githubId.toString(),
-                  login: ref.read(authNotifierProvider).user?.username ?? '')
-              ? () => promptEditPost(context, ref, post)
-              : null,
-          onDelete: post.isAuthoredBy(
-                  userId:
-                      ref.read(authNotifierProvider).user?.githubId.toString(),
-                  login: ref.read(authNotifierProvider).user?.username ?? '')
-              ? () async {
-                  try {
-                    await ref
-                        .read(exploreFeedNotifierProvider.notifier)
-                        .deletePost(post.id);
-                  } on Object catch (e) {
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                            content: Text(
-                                'Could not delete post: ${describeApiError(e)}')),
-                      );
-                    }
-                  }
-                }
-              : null,
-        );
-
-    final left = <Widget>[
-      for (var i = 0; i < feed.posts.length; i += 2) cardFor(feed.posts[i]),
-    ];
-    final right = <Widget>[
-      for (var i = 1; i < feed.posts.length; i += 2) cardFor(feed.posts[i]),
-    ];
-
-    return SingleChildScrollView(
-      physics: const AlwaysScrollableScrollPhysics(),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Expanded(child: Column(children: left)),
-          const SizedBox(width: AppSpacing.md),
-          Expanded(child: Column(children: right)),
-        ],
-      ),
     );
   }
 }

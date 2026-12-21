@@ -13,7 +13,6 @@ import '../../../core/theme/app_spacing.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/github_avatar.dart';
 import '../../../core/widgets/edit_text_dialog.dart';
-import '../../../core/widgets/local_media_image.dart';
 import 'post_media_view.dart';
 import '../../di/providers.dart';
 import '../../profile/widgets/user_profile_sheet.dart';
@@ -178,6 +177,7 @@ class PostCard extends ConsumerWidget {
         ? AppColors.dark
         : AppColors.light;
 
+    final media = post.effectiveMedia;
     return MouseRegion(
       cursor:
           onTap == null ? SystemMouseCursors.basic : SystemMouseCursors.click,
@@ -215,19 +215,9 @@ class PostCard extends ConsumerWidget {
                   _header(context, ref, colors),
                   const SizedBox(height: AppSpacing.md),
                   _content(context, colors),
-                  if (post.media.isNotEmpty) ...[
+                  if (media.isNotEmpty) ...[
                     const SizedBox(height: AppSpacing.md),
-                    PostMediaCarousel(media: post.media),
-                  ] else ...[
-                    if (post.imageUrl != null) ...[
-                      const SizedBox(height: AppSpacing.md),
-                      _RemoteMedia(url: post.imageUrl!, colors: colors),
-                    ],
-                    if (post.gifUrl != null) ...[
-                      const SizedBox(height: AppSpacing.md),
-                      _RemoteMedia(
-                          url: post.gifUrl!, colors: colors, isGif: true),
-                    ],
+                    PostMediaView(media: media),
                   ],
                   if (post.linkMeta != null) ...[
                     const SizedBox(height: AppSpacing.md),
@@ -504,35 +494,6 @@ class _ActionButton extends StatelessWidget {
                 ),
               ),
             ],
-          ),
-        ),
-      );
-}
-
-class _RemoteMedia extends StatelessWidget {
-  const _RemoteMedia({
-    required this.url,
-    required this.colors,
-    this.isGif = false,
-  });
-
-  final String url;
-  final AppColors colors;
-  final bool isGif;
-
-  @override
-  Widget build(BuildContext context) => ClipRRect(
-        borderRadius: BorderRadius.circular(AppSpacing.inputRadius),
-        child: Container(
-          color: colors.bgElevated,
-          // Cap media height so a tall image cannot push a Masonry card
-          // past its column (the 213px bottom-overflow bug).
-          constraints: const BoxConstraints(maxHeight: 260),
-          child: LocalMediaImage(
-            source: url,
-            width: double.infinity,
-            height: 240,
-            fit: BoxFit.cover,
           ),
         ),
       );
