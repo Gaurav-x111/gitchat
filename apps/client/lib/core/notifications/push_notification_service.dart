@@ -374,8 +374,12 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
 /// Foreground push orchestration: permissions, token sync, foreground
 /// routing, and CallKit accept/decline events.
 class PushNotificationService {
-  PushNotificationService({FlutterLocalNotificationsPlugin? plugin})
-      : _plugin = plugin ?? FlutterLocalNotificationsPlugin();
+  PushNotificationService({
+    FlutterLocalNotificationsPlugin? plugin,
+    this.onMessageReceived,
+  }) : _plugin = plugin ?? FlutterLocalNotificationsPlugin();
+
+  final Future<void> Function()? onMessageReceived;
 
   final FlutterLocalNotificationsPlugin _plugin;
   final StreamController<String> _openChat =
@@ -530,7 +534,13 @@ class PushNotificationService {
   /// Route one FCM data payload (foreground path).
   Future<PushDataKind> routeData(Map<dynamic, dynamic> raw) {
     final router = PushRouter(
-      onMessageNew: (data) => showHeadsUpMessageNotification(_plugin, data),
+      onMessageNew: (data) async {
+        await showHeadsUpMessageNotification(_plugin, data);
+        final cb = onMessageReceived;
+        if (cb != null) {
+          unawaited(cb().catchError((Object _) {}));
+        }
+      },
       onCallInvite: (data) async {
         await FlutterCallkitIncoming.showCallkitIncoming(
           buildCallKitParams(data),

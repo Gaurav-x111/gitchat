@@ -101,5 +101,6 @@ final transportEngineProvider = Provider<HybridTransportEngine>((ref) {
     core: coreService,
     appDataDir: () => ref.read(accountDataDirProvider.future),
     fetchPeer: (username) => ref.read(peerProvider(username).future),
+    bridgeInitializer: ensureRustBridgeInitialized,
   );
 });

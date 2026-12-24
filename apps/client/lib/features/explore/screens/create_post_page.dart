@@ -289,7 +289,7 @@ class _CreatePostPageState extends ConsumerState<CreatePostPage> {
                               'Share your thoughts, or use @username to mention someone...',
                           border: InputBorder.none,
                           filled: false,
-                          contentPadding: EdgeInsets.zero,
+                          contentPadding: EdgeInsets.all(AppSpacing.md),
                         ),
                       ),
                       const SizedBox(height: AppSpacing.md),
@@ -362,7 +362,7 @@ class _CreatePostPageState extends ConsumerState<CreatePostPage> {
                           children: [
                             OutlinedButton.icon(
                               onPressed: () => _pickLocalMedia(gif: false),
-                              icon: const Icon(Icons.upload_file, size: 18),
+                              icon: const Icon(Icons.image_outlined, size: 18),
                               label: Text(_stagedMedia.isEmpty
                                   ? 'Upload image'
                                   : 'Upload another image'),
@@ -817,6 +817,7 @@ class _ActionChip extends StatelessWidget {
           ],
         ),
         selected: true,
+        showCheckmark: false,
         onSelected: (_) => onTap(),
         backgroundColor: colors.bgElevated,
         checkmarkColor: colors.accentBlue,

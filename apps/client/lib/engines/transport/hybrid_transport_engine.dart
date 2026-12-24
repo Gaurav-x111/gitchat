@@ -314,13 +314,18 @@ class HybridTransportEngine implements TransportEngine {
     if (await _isBridgeAvailable()) {
       try {
         return await core.decryptOfflinePayloadAsync(dir, envelope);
-      } on Object catch (_) {
+      } on Object catch (rustError, rustStack) {
+        debugPrint('[HybridTransportEngine] Rust decrypt failed: $rustError');
         final seed = await loadLocalIdentitySecretSeed(dir);
         if (seed == null) rethrow;
-        return decryptClassicalEnvelope(
-          localSecretSeed: seed,
-          envelopeJson: envelope,
-        );
+        try {
+          return await decryptClassicalEnvelope(
+            localSecretSeed: seed,
+            envelopeJson: envelope,
+          );
+        } on Object {
+          Error.throwWithStackTrace(rustError, rustStack);
+        }
       }
     }
     _warnBridgeUnavailable();

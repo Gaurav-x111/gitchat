@@ -887,15 +887,36 @@ class _CommentComposer extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: AppSpacing.sm),
-                IconButton.filled(
-                  tooltip: 'Post comment',
-                  icon: submitting
-                      ? const SizedBox.square(
-                          dimension: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.send, size: 18),
-                  onPressed: submitting ? null : onSend,
+                Builder(
+                  builder: (context) {
+                    final theme = Theme.of(context);
+                    final fg = theme.brightness == Brightness.dark
+                        ? Colors.black
+                        : Colors.white;
+                    final disabledFg = theme.brightness == Brightness.dark
+                        ? Colors.black54
+                        : Colors.white70;
+                    return IconButton.filled(
+                      tooltip: 'Post comment',
+                      style: IconButton.styleFrom(
+                        backgroundColor: theme.colorScheme.primary,
+                        foregroundColor: fg,
+                        disabledBackgroundColor:
+                            theme.colorScheme.primary.withValues(alpha: 0.38),
+                        disabledForegroundColor: disabledFg,
+                      ),
+                      icon: submitting
+                          ? SizedBox.square(
+                              dimension: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: fg,
+                              ),
+                            )
+                          : const Icon(Icons.send, size: 18),
+                      onPressed: submitting ? null : onSend,
+                    );
+                  },
                 ),
               ],
             ),

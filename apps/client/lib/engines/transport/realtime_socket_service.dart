@@ -103,13 +103,28 @@ class RealtimeSocketService {
       _channel = channel;
       _subscription = channel.stream.listen(
         _handleFrame,
-        onError: (Object _) => _scheduleReconnect(),
-        onDone: _scheduleReconnect,
+        onError: (Object _) {
+          if (identical(_channel, channel)) _scheduleReconnect();
+        },
+        onDone: () {
+          if (identical(_channel, channel)) _scheduleReconnect();
+        },
       );
-      _backoffSeconds = 1;
-      _emitConnection(true);
-      _pingTimer?.cancel();
-      _pingTimer = Timer.periodic(pingInterval, (_) => send({'type': 'ping'}));
+      unawaited(
+        channel.ready.then<void>(
+          (_) {
+            if (_disposed || !identical(_channel, channel)) return;
+            _backoffSeconds = 1;
+            _emitConnection(true);
+            _pingTimer?.cancel();
+            _pingTimer =
+                Timer.periodic(pingInterval, (_) => send({'type': 'ping'}));
+          },
+          onError: (Object _) {
+            if (identical(_channel, channel)) _scheduleReconnect();
+          },
+        ),
+      );
     } on Object catch (_) {
       _scheduleReconnect();
     } finally {
@@ -130,7 +145,7 @@ class RealtimeSocketService {
     final delay = Duration(
       seconds: math.min(_backoffSeconds, maxBackoff.inSeconds),
     );
-    _backoffSeconds *= 2;
+    _backoffSeconds = math.min(_backoffSeconds * 2, maxBackoff.inSeconds);
     _reconnectTimer?.cancel();
     _reconnectTimer = Timer(delay, () => unawaited(ensureConnected()));
   }

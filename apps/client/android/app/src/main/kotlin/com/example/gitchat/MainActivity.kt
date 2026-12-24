@@ -3,7 +3,10 @@ package com.example.gitchat
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.net.Uri
+import android.content.Context
 import android.os.Build
+import android.os.Bundle
+import android.util.Log
 import android.os.Debug
 import android.provider.Settings
 import android.view.WindowManager
@@ -16,6 +19,22 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterFragmentActivity() {
     private var eventSink: EventChannel.EventSink? = null
     private var initialLink: String? = null
+
+    private external fun nativeInitAndroidContext(context: Context)
+
+    private fun initRustAndroidContext() {
+        try {
+            System.loadLibrary("gitchat_rust_core")
+            nativeInitAndroidContext(applicationContext)
+        } catch (e: UnsatisfiedLinkError) {
+            Log.w("GitChat", "gitchat_rust_core unavailable for Android context init", e)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        initRustAndroidContext()
+        super.onCreate(savedInstanceState)
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)

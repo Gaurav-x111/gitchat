@@ -67,6 +67,7 @@ class DurableObjectCallEngine implements CallEngine {
         Uri.parse('$baseUrl/ws/call/${Uri.encodeComponent(roomId)}'),
       );
       _channel = channel;
+      channel.ready.ignore();
       _subscription = channel.stream.listen(
         _handleMessage,
         onError: (Object _) => _emitState(CallState.error),

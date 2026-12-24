@@ -78,23 +78,37 @@ class _PostMediaCarouselState extends State<PostMediaCarousel> {
   Widget build(BuildContext context) {
     final items = widget.media;
     if (items.isEmpty) return const SizedBox.shrink();
+    double? aspectRatioOf(PostMediaItem item) {
+      final w = item.width;
+      final h = item.height;
+      if (w == null || h == null || w <= 0 || h <= 0) return null;
+      return (w / h).clamp(0.75, 1.91).toDouble();
+    }
+
     if (items.length == 1) {
-      Widget image = GestureDetector(
-        onTap: () => _openViewer(0),
-        child: _MediaPreviewFrame(
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(AppSpacing.inputRadius),
-            child: LayoutBuilder(
-              builder: (context, constraints) => LocalMediaImage(
-                source: resolveServerMediaUrl(items.first.url),
-                fit: BoxFit.cover,
-                height: constraints.maxHeight,
-                width:
-                    constraints.maxWidth > 1080 ? 1080 : constraints.maxWidth,
-              ),
+      final ratio = aspectRatioOf(items.first);
+      final mediaWidget = ClipRRect(
+        borderRadius: BorderRadius.circular(AppSpacing.inputRadius),
+        child: Container(
+          color: Colors.black.withValues(alpha: 0.2),
+          child: LayoutBuilder(
+            builder: (context, constraints) => LocalMediaImage(
+              source: resolveServerMediaUrl(items.first.url),
+              fit: BoxFit.contain,
+              height: ratio != null ? constraints.maxHeight : null,
+              width: constraints.maxWidth > 1080 ? 1080 : constraints.maxWidth,
             ),
           ),
         ),
+      );
+      Widget image = GestureDetector(
+        onTap: () => _openViewer(0),
+        child: ratio != null
+            ? _MediaPreviewFrame(aspectRatio: ratio, child: mediaWidget)
+            : ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 460),
+                child: mediaWidget,
+              ),
       );
       final tags = _heroTags();
       if (tags != null) image = Hero(tag: tags.first, child: image);
@@ -105,6 +119,7 @@ class _PostMediaCarouselState extends State<PostMediaCarousel> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _MediaPreviewFrame(
+          aspectRatio: aspectRatioOf(items.first),
           child: Stack(
             children: [
               PageView.builder(
@@ -114,14 +129,17 @@ class _PostMediaCarouselState extends State<PostMediaCarousel> {
                 itemBuilder: (context, i) {
                   Widget image = ClipRRect(
                     borderRadius: BorderRadius.circular(AppSpacing.inputRadius),
-                    child: LayoutBuilder(
-                      builder: (context, constraints) => LocalMediaImage(
-                        source: resolveServerMediaUrl(items[i].url),
-                        fit: BoxFit.cover,
-                        height: constraints.maxHeight,
-                        width: constraints.maxWidth > 1080
-                            ? 1080
-                            : constraints.maxWidth,
+                    child: Container(
+                      color: Colors.black.withValues(alpha: 0.2),
+                      child: LayoutBuilder(
+                        builder: (context, constraints) => LocalMediaImage(
+                          source: resolveServerMediaUrl(items[i].url),
+                          fit: BoxFit.contain,
+                          height: constraints.maxHeight,
+                          width: constraints.maxWidth > 1080
+                              ? 1080
+                              : constraints.maxWidth,
+                        ),
                       ),
                     ),
                   );
@@ -180,17 +198,22 @@ class _PostMediaCarouselState extends State<PostMediaCarousel> {
 /// Compact 4:3 preview framing, capped so tall/wide feed cards stay easy to
 /// scroll while the full uncropped image is shown in [FullScreenMediaViewer].
 class _MediaPreviewFrame extends StatelessWidget {
-  const _MediaPreviewFrame({required this.child});
+  const _MediaPreviewFrame({
+    required this.child,
+    this.aspectRatio,
+  });
 
   final Widget child;
+  final double? aspectRatio;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
         builder: (context, constraints) {
           final width = constraints.maxWidth;
+          final ratio = (aspectRatio ?? (4 / 3)).clamp(0.75, 1.91).toDouble();
           final height = width.isFinite
-              ? (width * 0.75).clamp(120.0, 280.0).toDouble()
-              : 240.0;
+              ? (width / ratio).clamp(160.0, 460.0).toDouble()
+              : 280.0;
           return SizedBox(
             width: double.infinity,
             height: height,

@@ -1,6 +1,8 @@
 // apps/client/lib/engines/transport/chat_repository.dart
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show debugPrint;
+
 import 'package:drift/drift.dart';
 
 import '../../data/database/app_database.dart';
@@ -263,12 +265,22 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
     await flushOutgoing();
   }
 
+  Future<int>? _syncInFlight;
+
   /// Drain the Worker inbox: decrypt, deduplicate into Drift, then ACK using
-  /// the exact server-issued string ids.
-  Future<int> syncInbox() async {
-    final messages =
-        await _transport.fetchOfflineMessages(currentUser.username);
-    return _ingestAll(messages);
+  /// the exact server-issued string ids. Concurrent calls share one drain.
+  Future<int> syncInbox() {
+    final existing = _syncInFlight;
+    if (existing != null) return existing;
+    final run = () async {
+      final messages =
+          await _transport.fetchOfflineMessages(currentUser.username);
+      return _ingestAll(messages);
+    }();
+    _syncInFlight = run;
+    return run.whenComplete(() {
+      if (identical(_syncInFlight, run)) _syncInFlight = null;
+    });
   }
 
   /// Ingest one hub-pushed `message.new` frame immediately (no poll wait).
@@ -331,6 +343,13 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
 
   /// Epoch-milliseconds helper for normalized server timestamps.
   static int createdAtMs(Object? raw) => parseServerCreatedAt(raw);
+
+  /// Normalize a server timestamp (epoch-ms or epoch-us) to epoch-us so it
+  /// matches `DateTime.now().microsecondsSinceEpoch` written for sent rows.
+  static int toEpochMicros(int raw, int fallbackMicros) {
+    if (raw <= 0) return fallbackMicros;
+    return raw < 100000000000000 ? raw * 1000 : raw;
+  }
 
   final Map<String, String> _deltaCursors = <String, String>{};
 
@@ -400,7 +419,7 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
       String plaintext;
       try {
         plaintext = await _decrypt(message.encryptedPayload);
-      } on Object {
+      } on Object catch (e) {
         // Notification quick-replies arrive as documented plaintext
         // ('plain-reply' nonce, sent from the recipient's background
         // isolate rate-limit-free reply action). Everything else that
@@ -408,6 +427,10 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
         if (message.nonce == 'plain-reply') {
           plaintext = message.encryptedPayload;
         } else {
+          debugPrint(
+            '[ChatRepository] decrypt failed for msg ${message.id} '
+            'from ${message.senderUsername}: $e',
+          );
           return false;
         }
       }
@@ -457,7 +480,7 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
               groupId: Value(message.groupId),
               deliveryStatus: const Value('delivered'),
               serverMessageId: Value(message.id),
-              createdAt: message.createdAt > 0 ? message.createdAt : now,
+              createdAt: toEpochMicros(message.createdAt, now),
               senderClientId: Value(incoming.senderClientId),
               replyToClientId: Value(incoming.replyToId),
               replyToSender: Value(incoming.replyToSender),
@@ -487,7 +510,7 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
     for (final row in rows) {
       final peer = row.peerUsername ?? '';
       if (peer.isEmpty) continue;
-      byPeer.putIfAbsent(peer, () => <DbMessage>[]).add(row);
+      byPeer.putIfAbsent(peer.toLowerCase(), () => <DbMessage>[]).add(row);
     }
     final result = <LocalConversation>[];
     for (final entry in byPeer.entries) {
@@ -503,7 +526,7 @@ class ChatRepository extends DatabaseAccessor<AppDatabase> {
       }
       final recent = msgs.length <= 3 ? msgs : msgs.sublist(msgs.length - 3);
       result.add(LocalConversation(
-        peerUsername: entry.key,
+        peerUsername: msgs.last.peerUsername ?? entry.key,
         lastMessageAtMicros: msgs.last.createdAt,
         lastMessage: previewLineOf(msgs.last.content),
         previewLines: recent.map((m) => previewLineOf(m.content)).toList(),

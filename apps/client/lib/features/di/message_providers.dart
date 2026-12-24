@@ -84,19 +84,30 @@ final realtimeSocketProvider = Provider<RealtimeSocketService>((ref) {
       // Delta poll / inbox sync reconciles anything missed.
     }
   });
+  final connSub = service.connectionStream.listen((connected) {
+    if (connected) {
+      unawaited(ref.read(inboxSyncServiceProvider).tick());
+    }
+  });
   final authSub = ref.listen<AuthState>(authNotifierProvider, (_, next) {
     if (next.isAuthenticated) {
       unawaited(service.ensureConnected());
+      unawaited(ref.read(inboxSyncServiceProvider).tick());
     }
   });
-  final observer = _ResumeObserver(service);
+  final observer = _ResumeObserver(
+    service,
+    () => unawaited(ref.read(inboxSyncServiceProvider).tick()),
+  );
   WidgetsBinding.instance.addObserver(observer);
   ref.onDispose(() async {
     WidgetsBinding.instance.removeObserver(observer);
     authSub.close();
+    await connSub.cancel();
     await eventSub.cancel();
     await service.dispose();
   });
+  ref.read(inboxSyncServiceProvider);
   if (ref.read(authNotifierProvider).isAuthenticated) {
     unawaited(service.ensureConnected());
   }
@@ -104,13 +115,15 @@ final realtimeSocketProvider = Provider<RealtimeSocketService>((ref) {
 });
 
 class _ResumeObserver with WidgetsBindingObserver {
-  _ResumeObserver(this._service);
+  _ResumeObserver(this._service, this._onResume);
   final RealtimeSocketService _service;
+  final VoidCallback _onResume;
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       unawaited(_service.reconnectNow());
+      _onResume();
     }
   }
 }
@@ -119,7 +132,12 @@ class _ResumeObserver with WidgetsBindingObserver {
 /// CallKit). Binds the shared DioClient for token sync and initializes on
 /// sign-in; safe no-op when Firebase is unconfigured.
 final pushNotificationServiceProvider = Provider<PushNotificationService>((ref) {
-  final service = PushNotificationService();
+  final service = PushNotificationService(
+    onMessageReceived: () async {
+      if (!ref.read(authNotifierProvider).isAuthenticated) return;
+      await ref.read(inboxSyncServiceProvider).tick();
+    },
+  );
   service.bindClient(ref.watch(dioClientProvider));
   final authSub = ref.listen<AuthState>(authNotifierProvider, (_, next) {
     if (next.isAuthenticated) {

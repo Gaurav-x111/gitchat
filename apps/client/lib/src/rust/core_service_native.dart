@@ -8,6 +8,8 @@
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show debugPrint;
+
 import 'api/blobs.dart' as rust_blobs;
 import 'api/backup.dart' as rust_backup;
 import 'api/crypto.dart' as rust_crypto;
@@ -284,6 +286,7 @@ class _NativeBundle implements CoreServiceBundle {
       } on Object catch (e) {
         _ready = false;
         _initError = e.toString();
+        debugPrint('[core_service] RustLib.init failed: $e');
       }
       return _ready;
     }();

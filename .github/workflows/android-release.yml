@@ -30,6 +30,31 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Install Android NDK and native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          NDK_DIR="$SDK_ROOT/ndk/29.0.14206865"
+          if [ ! -d "$NDK_DIR" ]; then
+            SDKMANAGER="$(command -v sdkmanager || echo "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager")"
+            set +o pipefail
+            yes | "$SDKMANAGER" "ndk;29.0.14206865" >/dev/null
+            set -o pipefail
+          fi
+          test -d "$NDK_DIR"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Install Rust Android toolchain and cargo-ndk
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+          cargo install cargo-ndk --locked
+
       - name: Decode release keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -40,47 +65,73 @@ jobs:
           fi
           mkdir -p "$RUNNER_TEMP/keystore"
           echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/keystore/release.jks"
-          cat > apps/client/android/key.properties <<EOF
+          cat > apps/client/android/key.properties <<KEYEOF
           storeFile=$RUNNER_TEMP/keystore/release.jks
           storePassword=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}
+          keyAlias=${{ secrets.ANDROID_KEYSTORE_ALIAS }}
           keyPassword=${{ secrets.ANDROID_KEY_PASSWORD }}
-          EOF
+          KEYEOF
 
       - name: Install dependencies
         working-directory: apps/client
         run: flutter pub get
 
+      - name: Build Rust core for Android
+        working-directory: apps/client/rust
+        run: |
+          mkdir -p ../android/app/src/main/jniLibs
+          cargo ndk -t arm64-v8a -t armeabi-v7a --platform 24 \
+            -o ../android/app/src/main/jniLibs \
+            build --release
+          for abi in arm64-v8a armeabi-v7a; do
+            rm -f \
+              "../android/app/src/main/jniLibs/$abi/libiroh.so" \
+              "../android/app/src/main/jniLibs/$abi/libiroh_relay.so" \
+              "../android/app/src/main/jniLibs/$abi/libirpc.so"
+            test -f "../android/app/src/main/jniLibs/$abi/libgitchat_rust_core.so"
+          done
+
       - name: Analyze and test
         working-directory: apps/client
         run: |
+          cargo test --manifest-path rust/Cargo.toml
           flutter analyze lib/
           flutter test
 
       - name: Build release APK
         working-directory: apps/client
-        env:
-          CARGO_BUILD_JOBS: 2
-        run: flutter build apk --release --split-per-abi
+        run: |
+          flutter build apk --release \
+            --split-per-abi \
+            --target-platform android-arm,android-arm64 \
+            --obfuscate \
+            --split-debug-info=build/symbols
 
-      - name: Generate checksums
+      - name: Verify Rust library packaged and generate checksums
         working-directory: apps/client/build/app/outputs/flutter-apk
-        run: sha256sum *.apk > SHA256SUMS.txt
+        run: |
+          unzip -l app-arm64-v8a-release.apk | grep -q "lib/arm64-v8a/libgitchat_rust_core.so"
+          unzip -l app-armeabi-v7a-release.apk | grep -q "lib/armeabi-v7a/libgitchat_rust_core.so"
+          sha256sum app-arm64-v8a-release.apk app-armeabi-v7a-release.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: gitchat-release
           path: |
-            apps/client/build/app/outputs/flutter-apk/*.apk
+            apps/client/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+            apps/client/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
             apps/client/build/app/outputs/flutter-apk/SHA256SUMS.txt
+            apps/client/build/symbols
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            apps/client/build/app/outputs/flutter-apk/*.apk
+            apps/client/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+            apps/client/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
             apps/client/build/app/outputs/flutter-apk/SHA256SUMS.txt
           generate_release_notes: true
           fail_on_unmatched_files: true
